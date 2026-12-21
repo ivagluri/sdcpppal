@@ -767,6 +767,16 @@ class TestModelPresets:
         monkeypatch.setattr(S, "get_capabilities", caps)
         out = await S.get_current_model()
         assert out["loaded"] is True and out["preset"] == "z_image_turbo"
+        assert out["edits"] is False
+
+    async def test_get_current_model_flags_edit_capable(self, fake_sd, monkeypatch):
+        fake_sd(loaded=("flux3-klein", ZIT))
+
+        async def caps():
+            return {"model": {"name": "flux3-image-klein-Q8_0.gguf"}}
+
+        monkeypatch.setattr(S, "get_capabilities", caps)
+        assert (await S.get_current_model())["edits"] is True
 
 
 # The file ids on the maintainer's box at the time of writing, plus the

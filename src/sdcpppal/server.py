@@ -960,6 +960,15 @@ async def generate_image(
     should keep or open the file; relative paths resolve against this
     server's working directory, which is usually not your workspace.
 
+    EDITING AN EXISTING IMAGE ("add a hat", "make the shirt red", "change
+    the background"): pass the image in ref_images, NOT init_image, and
+    describe the change in prompt. Leave strength, width and height unset so
+    the output keeps the source's framing. This needs a model with
+    `edits: true` (see get_current_model / list_models); if the loaded one
+    can't edit, pass model= with one that can. init_image is only for a
+    loose redraw "in the spirit of" an image; it repaints the whole frame
+    and loses faces, text and details.
+
     Submits a job to the running sd-server, polls until completion, writes
     images to disk, and returns the absolute paths plus a JPEG preview of
     each image (longest side capped) so you can check what you made.
@@ -977,7 +986,8 @@ async def generate_image(
         scheduler: Scheduler name (e.g. "karras", "discrete"). See list_schedulers().
         clip_skip: CLIP skip layer count (-1 = model default).
         strength: img2img/inpaint denoising strength (0.0-1.0) when init_image is set.
-        init_image: Input image for img2img. ABSOLUTE file path OR base64
+        init_image: NOT for edits (use ref_images). Loose img2img redraw:
+                    the whole image is repainted at `strength`. ABSOLUTE file path OR base64
                     string OR data URL (data:image/...;base64,...). Paths may
                     be in the server's default output dir (so you can rework
                     an image you just generated) or the configured input
@@ -1208,18 +1218,28 @@ async def get_capabilities() -> dict[str, Any]:
 
 @mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def get_current_model() -> dict[str, Any]:
-    """Return the model currently loaded in sd-server (and its name for generate_image's model=)."""
+    """Return the model currently loaded in sd-server (and its name for generate_image's model=).
+
+    `edits: true` means it can edit an existing image from an instruction via
+    generate_image's ref_images. With `edits: false`, pick an edit-capable
+    model from list_models() for edits.
+    """
     caps = await get_capabilities()
     if "error" in caps:
         return caps
     info = caps.get("model")
     try:
-        name = _learn_from_status(await _get_json("/sdcpp/v1/models/status"))
+        status = await _get_json("/sdcpp/v1/models/status")
     except (httpx.HTTPError, ValueError):
-        name = None
+        status = {}
+    name = _learn_from_status(status)
     if not info:
         return {"loaded": False, "error": "no model is loaded on sd-server"}
-    return {**info, "loaded": True, "preset": name}
+    recipe = status.get("recipe") if isinstance(status, dict) else None
+    out = {**info, "loaded": True, "preset": name}
+    if recipe:
+        out["edits"] = _can_edit(recipe)
+    return out
 
 
 @mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
