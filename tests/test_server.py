@@ -527,3 +527,261 @@ class TestDisplayRule:
         (line,) = r.structuredContent["display_markdown"]
         assert line.startswith("![Bruno - noir](<" + str(out))
         assert line.endswith(".png>)")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Model presets
+# ─────────────────────────────────────────────────────────────────────────────
+
+ZIT = {
+    "diffusion_model": "diffusion_models/z_image_turbo.safetensors",
+    "llm": "text_encoders/qwen_3_4b.safetensors",
+    "vae": "vae/flux1-ae.safetensors",
+}
+ANIMA = {
+    "diffusion_model": "diffusion_models/Anthroblend-anima.safetensors",
+    "llm": "text_encoders/qwen3-0.6b-q8.gguf",
+    "vae": "vae/qwen_image_vae.safetensors",
+}
+RECIPES = [
+    {"id": "z-image-turbo", "name": "Z-Image Turbo",
+     "defaults": {"cfg_scale": 1, "steps": 9, "sampling_method": "euler", "width": 1024, "height": 1024}},
+    {"id": "anima", "name": "Anima",
+     "defaults": {"cfg_scale": 4, "steps": 20, "sampling_method": "euler", "width": 1024, "height": 1024}},
+]
+
+
+class FakeSd:
+    """Fake sd-server: tracks loaded model, honours per-request model switches."""
+
+    def __init__(self, loaded=None, files=None):
+        self.loaded = loaded  # (recipe, models) or None
+        self.files = files if files is not None else list(ZIT.values()) + list(ANIMA.values())
+        self.bodies: list[dict] = []
+
+    async def get(self, path):
+        if path == "/sdcpp/v1/models/status":
+            if not self.loaded:
+                return {"state": "empty", "recipe": None, "models": {}}
+            return {"state": "configured", "recipe": self.loaded[0], "models": dict(self.loaded[1])}
+        if path == "/sdcpp/v1/model-files":
+            return {"files": [{"id": f} for f in self.files]}
+        if path == "/sdcpp/v1/recipes":
+            return {"recipes": RECIPES}
+        if path.startswith("/sdcpp/v1/jobs/"):
+            png = base64.standard_b64encode(_png_bytes(64, 64)).decode()
+            return {"id": "j1", "status": "completed",
+                    "result": {"output_format": "png", "images": [{"index": 0, "b64_json": png}]}}
+        raise AssertionError(path)
+
+    async def post(self, path, body):
+        import httpx
+
+        self.bodies.append(body)
+        if "model" in body:
+            self.loaded = (body["model"]["recipe"], body["model"]["models"])
+        if not self.loaded:
+            req = httpx.Request("POST", "http://sd" + path)
+            resp = httpx.Response(
+                503, request=req,
+                json={"error": "No current model is configured", "code": "model_not_loaded"},
+            )
+            raise httpx.HTTPStatusError("503", request=req, response=resp)
+        return {"id": "j1"}
+
+
+@pytest.fixture
+def fake_sd(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(S, "_config_models", {})
+    monkeypatch.setattr(S, "_default_model", None)
+    monkeypatch.setattr(S, "_default_output_dir", tmp_path / "out")
+    # Learning/config tests: no built-in family detection (tested separately).
+    monkeypatch.setattr(S, "_FAMILY_RULES", [])
+
+    def install(**kw):
+        sd = FakeSd(**kw)
+        monkeypatch.setattr(S, "_get_json", sd.get)
+        monkeypatch.setattr(S, "_post_json", sd.post)
+        return sd
+
+    return install
+
+
+async def _call(name, args):
+    from fastmcp import Client
+
+    async with Client(S.mcp) as c:
+        return await c.call_tool_mcp(name, args)
+
+
+def _out(r):
+    """Tool output as a dict: structured content, or the JSON text for error dicts."""
+    import json
+
+    return r.structuredContent if r.structuredContent is not None else json.loads(r.content[0].text)
+
+
+def _learn(sd_models, recipe):
+    S._learn_from_status({"state": "configured", "recipe": recipe, "models": sd_models})
+
+
+@pytest.mark.asyncio
+class TestModelPresets:
+    async def test_learns_loaded_model_and_lists_it(self, fake_sd):
+        fake_sd(loaded=("z-image-turbo", ZIT))
+        r = await _call("list_models", {})
+        out = r.structuredContent
+        assert out["loaded"] == "z_image_turbo"
+        assert out["models"] == [{
+            "name": "z_image_turbo", "family": "Z-Image Turbo", "loaded": True,
+            "default_size": "1024x1024", "default_steps": 9,
+        }]
+        assert "z_image_turbo" in S._load_learned()
+
+    async def test_ignores_unconfigured_and_current_pseudo_recipe(self, fake_sd):
+        assert S._learn_from_status({"state": "empty"}) is None
+        assert S._learn_from_status({"state": "configured", "recipe": "@current", "models": ZIT}) is None
+        assert S._load_learned() == {}
+
+    async def test_hides_presets_with_missing_files_or_recipe(self, fake_sd):
+        fake_sd(loaded=None, files=list(ZIT.values()))  # anima files gone
+        _learn(ZIT, "z-image-turbo")
+        _learn(ANIMA, "anima")
+        S._learn_from_status({"state": "configured", "recipe": "gone-recipe",
+                              "models": {"diffusion_model": ZIT["diffusion_model"].replace("z_", "y_")}})
+        r = await _call("list_models", {})
+        assert [m["name"] for m in r.structuredContent["models"]] == ["z_image_turbo"]
+
+    async def test_config_presets_listed(self, fake_sd, monkeypatch):
+        fake_sd(loaded=None)
+        monkeypatch.setattr(S, "_config_models", {"my-anima": {"recipe": "anima", "models": ANIMA}})
+        r = await _call("list_models", {})
+        assert [m["name"] for m in r.structuredContent["models"]] == ["my-anima"]
+
+    async def test_switch_applies_recipe_defaults_but_caller_wins(self, fake_sd, tmp_path):
+        sd = fake_sd(loaded=("z-image-turbo", ZIT))
+        _learn(ANIMA, "anima")
+        r = await _call("generate_image", {"prompt": "x", "model": "Anthroblend-anima",
+                                           "steps": 30, "output_dir": str(tmp_path), "inline": False})
+        assert r.structuredContent["model"] == "Anthroblend-anima"
+        body = sd.bodies[-1]
+        assert body["model"] == {"recipe": "anima", "models": ANIMA}
+        assert body["sample_params"]["sample_steps"] == 30          # caller
+        assert body["sample_params"]["guidance"]["txt_cfg"] == 4     # recipe default
+        assert body["width"] == 1024
+
+    async def test_naming_loaded_model_does_not_switch(self, fake_sd, tmp_path):
+        sd = fake_sd(loaded=("z-image-turbo", ZIT))
+        await _call("generate_image", {"prompt": "x", "model": "z_image_turbo",
+                                       "output_dir": str(tmp_path), "inline": False})
+        assert "model" not in sd.bodies[-1]
+        assert "sample_params" not in sd.bodies[-1]  # no defaults injected
+
+    async def test_unknown_model_lists_names(self, fake_sd):
+        fake_sd(loaded=("z-image-turbo", ZIT))
+        out = _out(await _call("generate_image", {"prompt": "x", "model": "nope"}))
+        assert "unknown model 'nope'" in out["error"]
+        assert "z_image_turbo" in out["error"]
+
+    async def test_nothing_loaded_gives_clear_error(self, fake_sd):
+        fake_sd(loaded=None)
+        _learn(ZIT, "z-image-turbo")
+        out = _out(await _call("generate_image", {"prompt": "x"}))
+        assert out["error_code"] == "model_not_loaded"
+        assert "model=<name>" in out["error"]
+        assert out["models"] == ["z_image_turbo"]
+
+    async def test_nothing_loaded_and_nothing_learned(self, fake_sd):
+        fake_sd(loaded=None)
+        out = _out(await _call("generate_image", {"prompt": "x"}))
+        assert "load a model once in the sd-server web UI" in out["error"]
+
+    async def test_nothing_loaded_uses_default_model(self, fake_sd, monkeypatch, tmp_path):
+        sd = fake_sd(loaded=None)
+        _learn(ANIMA, "anima")
+        monkeypatch.setattr(S, "_default_model", "Anthroblend-anima")
+        r = await _call("generate_image", {"prompt": "x", "output_dir": str(tmp_path), "inline": False})
+        assert r.structuredContent["model"] == "Anthroblend-anima"
+        assert len(sd.bodies) == 2 and "model" in sd.bodies[1]
+
+    async def test_get_current_model_reports_preset(self, fake_sd, monkeypatch):
+        fake_sd(loaded=("z-image-turbo", ZIT))
+
+        async def caps():
+            return {"model": {"name": "z_image_turbo.safetensors"}}
+
+        monkeypatch.setattr(S, "get_capabilities", caps)
+        out = await S.get_current_model()
+        assert out["loaded"] is True and out["preset"] == "z_image_turbo"
+
+
+# The file ids on the maintainer's box at the time of writing, plus the
+# recipes they map to per sd.cpp's docs/models/*.md.
+REAL_FILES = [
+    ("checkpoints", "checkpoints/v1-5-pruned-emaonly.safetensors"),
+    ("diffusion_models", "diffusion_models/Anthroblend-anima.safetensors"),
+    ("diffusion_models", "diffusion_models/flux3-image-klein-Q8_0.gguf"),
+    ("diffusion_models", "diffusion_models/krea2_turbo_int8_convrot.safetensors"),
+    ("diffusion_models", "diffusion_models/moss_image_base_int8_convrot.safetensors"),
+    ("diffusion_models", "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors"),
+    ("diffusion_models", "diffusion_models/z_image_turbo_int8_convrot.safetensors"),
+    ("loras", "lora/moss-totev-anthro.safetensors"),
+    ("text_encoders", "text_encoders/Qwen3.5-9B-IQ4_XS.gguf"),
+    ("text_encoders", "text_encoders/qwen3-0.6b-q8.gguf"),
+    ("text_encoders", "text_encoders/qwen3vl_4b_int8_convrot.safetensors"),
+    ("text_encoders", "text_encoders/qwen3vl_8b_int8_convrot.safetensors"),
+    ("text_encoders", "text_encoders/qwen_3_4b.safetensors"),
+    ("tokenizers", "tokenizers/tokenizer-moss.json"),
+    ("vae", "vae/flux1-ae.safetensors"),
+    ("vae", "vae/flux2-vae.safetensors"),
+    ("vae", "vae/qwen_image_2.1_vae_bf16.safetensors"),
+    ("vae", "vae/qwen_image_vae.safetensors"),
+]
+
+
+class TestFamilyDetection:
+    def _detect(self, files=REAL_FILES):
+        recipes = {r["recipe"]: {} for r in S._FAMILY_RULES}
+        return S._detect_presets([{"category": c, "id": i} for c, i in files], recipes)
+
+    def test_real_box(self):
+        got = {n: (p["recipe"], p["models"]) for n, p in self._detect().items()}
+        assert got == {
+            "Anthroblend-anima": ("anima", {
+                "diffusion_model": "diffusion_models/Anthroblend-anima.safetensors",
+                "llm": "text_encoders/qwen3-0.6b-q8.gguf",
+                "vae": "vae/qwen_image_vae.safetensors"}),
+            "z_image_turbo_int8_convrot": ("z-image-turbo", {
+                "diffusion_model": "diffusion_models/z_image_turbo_int8_convrot.safetensors",
+                "llm": "text_encoders/qwen_3_4b.safetensors",
+                "vae": "vae/flux1-ae.safetensors"}),
+            "moss_image_base_int8_convrot": ("moss-image-base", {
+                "diffusion_model": "diffusion_models/moss_image_base_int8_convrot.safetensors",
+                "llm": "text_encoders/Qwen3.5-9B-IQ4_XS.gguf",
+                "tokenizer": "tokenizers/tokenizer-moss.json",
+                "vae": "vae/flux2-vae.safetensors"}),
+            "qwen_image_2.1_turbo_int8_convrot": ("qwen-image-21-turbo", {
+                "diffusion_model": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+                "llm": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+                "vae": "vae/qwen_image_2.1_vae_bf16.safetensors"}),
+            "flux3-image-klein-Q8_0": ("flux3-klein", {
+                "diffusion_model": "diffusion_models/flux3-image-klein-Q8_0.gguf",
+                "llm": "text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+                "vae": "vae/flux2-vae.safetensors"}),
+            "v1-5-pruned-emaonly": ("sd1-checkpoint", {
+                "model": "checkpoints/v1-5-pruned-emaonly.safetensors"}),
+        }
+
+    def test_krea2_offered_once_wan_vae_present(self):
+        got = self._detect(REAL_FILES + [("vae", "vae/wan_2.1_vae.safetensors")])
+        assert got["krea2_turbo_int8_convrot"]["recipe"] == "krea2-turbo"
+        assert got["krea2_turbo_int8_convrot"]["models"]["vae"] == "vae/wan_2.1_vae.safetensors"
+
+    def test_missing_encoder_hides_family(self):
+        files = [f for f in REAL_FILES if "qwen3-0.6b" not in f[1]]
+        assert "Anthroblend-anima" not in self._detect(files)
+
+    def test_unknown_recipe_on_server_skipped(self):
+        files = [{"category": c, "id": i} for c, i in REAL_FILES]
+        assert S._detect_presets(files, {"anima": {}}).keys() == {"Anthroblend-anima"}

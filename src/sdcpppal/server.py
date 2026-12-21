@@ -390,6 +390,249 @@ def _inline_preview(data: bytes, max_side: int) -> tuple[str, str]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Model presets ("load one model and you're done")
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Current sd-server builds pick a model per request via a "recipe" (model
+# family) plus a slot→file map (diffusion model, text encoder, VAE, ...).
+# Recipe slots only name a file *category*, so which text encoder / VAE goes
+# with which diffusion model can't be derived safely from filenames. Instead
+# sdcpppal builds presets from three sources, later ones winning:
+#   1. built-in family rules taken from sd.cpp's per-model docs (_FAMILY_RULES),
+#      offered only when every required file is on the server;
+#   2. combinations learned from sd-server whenever it reports a configured
+#      model (e.g. one loaded in its web UI);
+#   3. presets pinned in config.toml under [models.NAME].
+# Presets are named after the main model file's stem. Callers only see names.
+
+_PRIMARY_SLOTS = ("diffusion_model", "checkpoint", "model")
+
+_config_models: dict[str, dict[str, Any]] = {}
+_default_model: str | None = None
+
+
+# Built-in family rules, from stable-diffusion.cpp's docs/models/*.md: which
+# text encoder / VAE / tokenizer each recipe needs. Each slot maps to a regex
+# matched (case-insensitively) against /sdcpp/v1/model-files ids within the
+# given category. A preset is offered only when every listed slot matches a
+# file the server actually has. Learned and config.toml presets win.
+_DM = "diffusion_models"
+_FAMILY_RULES: list[dict[str, Any]] = [
+    {"recipe": "anima", "main": (_DM, r"anima"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_.]?0\.?6b|qwen_3_06b"),
+               "vae": ("vae", r"qwen_image_vae")}},
+    {"recipe": "z-image-turbo", "main": (_DM, r"z[-_]?image[-_]?turbo"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?4b(?!.*vl)"),
+               "vae": ("vae", r"(^|/)(flux1?[-_]?)?ae\.(safetensors|sft)$")}},
+    {"recipe": "z-image", "main": (_DM, r"z[-_]?image(?![-_]?(turbo|l2p))"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?4b(?!.*vl)"),
+               "vae": ("vae", r"(^|/)(flux1?[-_]?)?ae\.(safetensors|sft)$")}},
+    {"recipe": "moss-image-base", "main": (_DM, r"moss[-_]?image[-_]?base"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3\.?5[-_]?9b"),
+               "tokenizer": ("tokenizers", r"moss|qwen_?3\.?5"),
+               "vae": ("vae", r"flux[-_.]?2")}},
+    {"recipe": "moss-image-sft", "main": (_DM, r"moss[-_]?image[-_]?sft"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3\.?5[-_]?9b"),
+               "tokenizer": ("tokenizers", r"moss|qwen_?3\.?5"),
+               "vae": ("vae", r"flux[-_.]?2")}},
+    {"recipe": "krea2-turbo", "main": (_DM, r"krea[-_]?2[-_]?turbo"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?4b"),
+               "vae": ("vae", r"wan[-_]?2\.?1[-_]?vae")}},
+    {"recipe": "krea2-raw", "main": (_DM, r"krea[-_]?2(?![-_]?turbo)"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?4b"),
+               "vae": ("vae", r"wan[-_]?2\.?1[-_]?vae")}},
+    {"recipe": "qwen-image-21-turbo", "main": (_DM, r"qwen[-_]?image[-_]?2\.?1[-_]?turbo"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?8b"),
+               "vae": ("vae", r"qwen[-_]?image[-_]?2\.?1[-_]?vae")}},
+    {"recipe": "qwen-image-21", "main": (_DM, r"qwen[-_]?image[-_]?2\.?1(?![-_]?turbo)"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?8b"),
+               "vae": ("vae", r"qwen[-_]?image[-_]?2\.?1[-_]?vae")}},
+    {"recipe": "qwen-image", "main": (_DM, r"qwen[-_]?image(?![-_]?(2\.?1|edit|layered))"),
+     "slots": {"llm": ("text_encoders", r"qwen_?2\.?5[-_]?vl[-_]?7b"),
+               "vae": ("vae", r"qwen_image_vae")}},
+    {"recipe": "flux3-klein", "main": (_DM, r"flux[-_.]?3.*klein(?!.*base)"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?4b"),
+               "vae": ("vae", r"flux[-_.]?2")}},
+    {"recipe": "flux3-klein-base", "main": (_DM, r"flux[-_.]?3.*klein.*base"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?4b"),
+               "vae": ("vae", r"flux[-_.]?2")}},
+    {"recipe": "sd1-checkpoint", "main": ("checkpoints", r"v1[-_.]?[45]|sd[-_]?1[-_.]?[45]?|sd15"),
+     "main_slot": "model", "slots": {}},
+]
+
+
+def _detect_presets(files: list[dict[str, Any]], recipes: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Presets for families whose required files are all present (see _FAMILY_RULES)."""
+    by_cat: dict[str, list[str]] = {}
+    for f in files:
+        fid = f.get("id")
+        if isinstance(fid, str):
+            by_cat.setdefault(f.get("category") or fid.split("/", 1)[0], []).append(fid)
+    for ids in by_cat.values():
+        ids.sort()
+
+    def find(cat: str, pattern: str) -> list[str]:
+        rx = re.compile(pattern, re.IGNORECASE)
+        return [i for i in by_cat.get(cat, []) if rx.search(i)]
+
+    found: dict[str, dict[str, Any]] = {}
+    for rule in _FAMILY_RULES:
+        if rule["recipe"] not in recipes:
+            continue
+        slots: dict[str, str] = {}
+        for slot, (cat, pattern) in rule["slots"].items():
+            hits = find(cat, pattern)
+            if not hits:
+                break
+            slots[slot] = hits[0]
+        else:
+            for main in find(*rule["main"]):
+                name = Path(main).stem
+                if name not in found:
+                    found[name] = {
+                        "recipe": rule["recipe"],
+                        "models": {rule.get("main_slot", "diffusion_model"): main, **slots},
+                    }
+    return found
+
+
+def _presets_path() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return Path(base) / "sdcpppal" / "models.json"
+
+
+def _load_learned() -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(_presets_path().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_learned(presets: dict[str, dict[str, Any]]) -> None:
+    path = _presets_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(presets, indent=2, sort_keys=True))
+    tmp.replace(path)
+
+
+def _preset_name(models: dict[str, str]) -> str | None:
+    for slot in _PRIMARY_SLOTS:
+        if models.get(slot):
+            return Path(models[slot]).stem
+    return None
+
+
+def _learn_from_status(status: dict[str, Any]) -> str | None:
+    """Remember the configured model in a /models/status snapshot.
+
+    Returns the preset name of the currently loaded model, or None when
+    nothing usable is loaded.
+    """
+    if status.get("state") != "configured":
+        return None
+    recipe = status.get("recipe")
+    models = status.get("models") or {}
+    if not isinstance(recipe, str) or not recipe or recipe.startswith("@") or not models:
+        return None
+    name = _preset_name(models)
+    if not name:
+        return None
+    learned = _load_learned()
+    prev = learned.get(name) or {}
+    if prev.get("recipe") != recipe or prev.get("models") != models:
+        learned[name] = {
+            "recipe": recipe,
+            "models": dict(models),
+            "learned_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        try:
+            _save_learned(learned)
+        except OSError as e:
+            logger.warning("could not save learned model %s: %s", name, e)
+    return name
+
+
+async def _model_catalog() -> dict[str, Any]:
+    """Usable presets, filtered to what sd-server can actually load right now.
+
+    Returns {"current": name|None, "presets": {name: {recipe, models, recipe_info}}}.
+    """
+    status = await _get_json("/sdcpp/v1/models/status")
+    current = _learn_from_status(status)
+    files_resp, recipes_resp = await asyncio.gather(
+        _get_json("/sdcpp/v1/model-files"), _get_json("/sdcpp/v1/recipes")
+    )
+    files = files_resp.get("files") or []
+    have = {f.get("id") for f in files}
+    recipes = {r.get("id"): r for r in recipes_resp.get("recipes") or []}
+    presets: dict[str, dict[str, Any]] = {}
+    candidates = {**_detect_presets(files, recipes), **_load_learned(), **_config_models}
+    for name, p in candidates.items():
+        recipe = recipes.get(p.get("recipe"))
+        models = p.get("models") or {}
+        if not recipe or not models or not all(v in have for v in models.values()):
+            continue
+        presets[name] = {"recipe": p["recipe"], "models": dict(models), "recipe_info": recipe}
+    return {"current": current, "presets": presets}
+
+
+def _describe_preset(name: str, p: dict[str, Any], current: str | None) -> dict[str, Any]:
+    info = p["recipe_info"]
+    d = info.get("defaults") or {}
+    out: dict[str, Any] = {"name": name, "family": info.get("name") or p["recipe"], "loaded": name == current}
+    if d.get("width") and d.get("height"):
+        out["default_size"] = f"{d['width']}x{d['height']}"
+    if d.get("steps"):
+        out["default_steps"] = d["steps"]
+    if name == _default_model:
+        out["default"] = True
+    return out
+
+
+def _apply_recipe_defaults(body: dict[str, Any], defaults: dict[str, Any]) -> None:
+    """Fill fields the caller left out from the target recipe's own defaults.
+
+    Used only when a request switches models. These values come from
+    sd-server's recipe catalog (what its web UI applies on selection), so
+    this is not the "guessed fallback" that api.md's Optional Field
+    Semantics forbid. Explicit caller values always win.
+    """
+    sp = body.setdefault("sample_params", {})
+    g = sp.setdefault("guidance", {})
+    for key, target, field in (
+        ("cfg_scale", g, "txt_cfg"),
+        ("img_cfg_scale", g, "img_cfg"),
+        ("distilled_guidance", g, "distilled_guidance"),
+        ("steps", sp, "sample_steps"),
+        ("sampling_method", sp, "sample_method"),
+        ("scheduler", sp, "scheduler"),
+        ("flow_shift", sp, "flow_shift"),
+        ("custom_sigmas", sp, "custom_sigmas"),
+        ("width", body, "width"),
+        ("height", body, "height"),
+        ("strength", body, "strength"),
+    ):
+        if key in defaults and defaults[key] is not None and field not in target:
+            target[field] = defaults[key]
+    if not g:
+        sp.pop("guidance")
+    if not sp:
+        body.pop("sample_params")
+
+
+def _model_names_hint(catalog: dict[str, Any]) -> str:
+    names = sorted(catalog["presets"])
+    if not names:
+        return (
+            "sdcpppal doesn't know any models yet. Ask the user to load a model "
+            "once in the sd-server web UI; sdcpppal remembers it after that."
+        )
+    return "Available models: " + ", ".join(names) + "."
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # HTTP client
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -411,6 +654,14 @@ async def get_client() -> httpx.AsyncClient:
                 timeout=httpx.Timeout(30.0, connect=5.0),
             )
         return _client
+
+
+def _error_code(response: httpx.Response) -> str | None:
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    return data.get("code") if isinstance(data, dict) else None
 
 
 async def _get_json(path: str) -> dict[str, Any]:
@@ -537,6 +788,7 @@ async def generate_image(
     output_compression: int | None = None,
     timeout: float = DEFAULT_POLL_TIMEOUT,
     inline: bool | None = None,
+    model: str | None = None,
     ctx: Context | None = None,
 ) -> ToolResult | dict[str, Any]:
     """Generate image(s) from a prompt via stable-diffusion.cpp.
@@ -587,6 +839,10 @@ async def generate_image(
         output_format: "png", "jpeg", or "webp".
         output_compression: 0-100 for jpeg/webp.
         timeout: Max seconds to wait for the job to complete.
+        model: Model name from list_models(). Omit to use whatever sd-server
+               has loaded (the normal case). Naming a different model makes
+               sd-server swap weights, which is slow: only do it when the
+               user asks for that model, or when nothing is loaded.
         inline: Return the images inline as image content (default: on,
                 configurable via `inline_images` in config.toml). Set False
                 to get only the file paths.
@@ -639,14 +895,62 @@ async def generate_image(
     except OSError as e:
         return {"error": f"cannot prepare output dir: {e}"}
 
-    # Submit
-    try:
-        submit = await _post_json("/sdcpp/v1/img_gen", body)
-    except httpx.HTTPStatusError as e:
-        detail = e.response.text[:500]
-        return {"error": f"submit failed (HTTP {e.response.status_code}): {detail}"}
-    except httpx.RequestError as e:
-        return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
+    switched_to: str | None = None
+
+    async def _select(name: str, catalog: dict[str, Any]) -> str | None:
+        """Attach a model switch to body. Returns an error string or None."""
+        nonlocal switched_to
+        preset = catalog["presets"].get(name)
+        if preset is None:
+            return f"unknown model '{name}'. {_model_names_hint(catalog)}"
+        if name != catalog["current"]:
+            body["model"] = {"recipe": preset["recipe"], "models": preset["models"]}
+            _apply_recipe_defaults(body, preset["recipe_info"].get("defaults") or {})
+            switched_to = name
+        return None
+
+    if model:
+        try:
+            catalog = await _model_catalog()
+        except (httpx.HTTPError, ValueError) as e:
+            return {"error": f"cannot read sd-server model catalog: {e}"}
+        if err := await _select(model, catalog):
+            return {"error": err}
+
+    # Submit (once more with the configured default model if none is loaded)
+    submit: dict[str, Any] | None = None
+    for attempt in (1, 2):
+        try:
+            submit = await _post_json("/sdcpp/v1/img_gen", body)
+            break
+        except httpx.HTTPStatusError as e:
+            detail = e.response.text[:500]
+            if _error_code(e.response) == "model_not_loaded" and "model" not in body:
+                try:
+                    catalog = await _model_catalog()
+                except (httpx.HTTPError, ValueError):
+                    catalog = {"current": None, "presets": {}}
+                if attempt == 1 and _default_model and _default_model in catalog["presets"]:
+                    if ctx is not None:
+                        try:
+                            await ctx.info(f"no model loaded; loading default model {_default_model}")
+                        except Exception:
+                            pass
+                    await _select(_default_model, catalog)
+                    continue
+                return {
+                    "error": (
+                        "No model is loaded on sd-server. Call generate_image again "
+                        "with model=<name>, or ask the user to load one in the "
+                        "sd-server web UI. " + _model_names_hint(catalog)
+                    ),
+                    "error_code": "model_not_loaded",
+                    "models": sorted(catalog["presets"]),
+                }
+            return {"error": f"submit failed (HTTP {e.response.status_code}): {detail}"}
+        except httpx.RequestError as e:
+            return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
+    assert submit is not None
 
     job_id = submit.get("id")
     if not job_id:
@@ -688,6 +992,7 @@ async def generate_image(
     duration = _job_duration_seconds(job)
 
     meta = {
+        "model": switched_to or model,
         "paths": [str(p) for p in paths],
         "count": len(paths),
         "job_id": job_id,
@@ -731,11 +1036,41 @@ async def get_capabilities() -> dict[str, Any]:
 
 @mcp.tool(annotations=READONLY, timeout=15.0)
 async def get_current_model() -> dict[str, Any]:
-    """Return the model currently loaded in sd-server."""
+    """Return the model currently loaded in sd-server (and its name for generate_image's model=)."""
     caps = await get_capabilities()
     if "error" in caps:
         return caps
-    return caps.get("model") or {"error": "capabilities response missing 'model'"}
+    info = caps.get("model")
+    try:
+        name = _learn_from_status(await _get_json("/sdcpp/v1/models/status"))
+    except (httpx.HTTPError, ValueError):
+        name = None
+    if not info:
+        return {"loaded": False, "error": "no model is loaded on sd-server"}
+    return {**info, "loaded": True, "preset": name}
+
+
+@mcp.tool(annotations=READONLY, timeout=15.0)
+async def list_models() -> dict[str, Any]:
+    """List image models you can generate with, by name.
+
+    Pass a name as generate_image's `model` only when the user asks for that
+    model or when nothing is loaded; otherwise omit `model` and the loaded
+    one is used. Only models whose files exist on the server are listed.
+    """
+    try:
+        catalog = await _model_catalog()
+    except httpx.RequestError as e:
+        return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
+    except httpx.HTTPStatusError as e:
+        return {"error": f"HTTP {e.response.status_code}: {e.response.text[:200]}"}
+    models = [
+        _describe_preset(n, p, catalog["current"]) for n, p in sorted(catalog["presets"].items())
+    ]
+    out: dict[str, Any] = {"loaded": catalog["current"], "models": models}
+    if not models:
+        out["hint"] = _model_names_hint(catalog)
+    return out
 
 
 @mcp.tool(annotations=READONLY, timeout=15.0)
@@ -784,6 +1119,7 @@ def server_info() -> dict[str, Any]:
         "features": [
             "generate_image", "img2img", "inpaint", "control_net",
             "ref_images", "lora", "capabilities_discovery", "inline_images",
+            "model_presets",
         ],
     }
 
@@ -814,7 +1150,7 @@ def _load_config() -> dict:
 
 def main() -> None:
     global _project_root, _sdcpp_host, _default_output_dir
-    global _inline_default, _inline_max_side
+    global _inline_default, _inline_max_side, _default_model, _config_models
 
     logging.basicConfig(
         level=logging.INFO,
@@ -871,6 +1207,17 @@ def main() -> None:
         _inline_default = False
     elif "inline_images" in config:
         _inline_default = bool(config["inline_images"])
+    if config.get("default_model"):
+        _default_model = str(config["default_model"])
+    for name, p in (config.get("models") or {}).items():
+        if isinstance(p, dict) and p.get("recipe") and isinstance(p.get("models"), dict):
+            _config_models[str(name)] = {
+                "recipe": str(p["recipe"]),
+                "models": {str(k): str(v) for k, v in p["models"].items()},
+            }
+        else:
+            logger.warning("ignoring [models.%s]: needs recipe and a models table", name)
+
     if args.inline_max_side is not None:
         _inline_max_side = args.inline_max_side
     elif config.get("inline_max_side"):
