@@ -141,6 +141,8 @@ inline_images = true     # also return each image inline (JPEG preview)
 inline_max_side = 1024   # px, longest side of the preview
 ```
 
+Model choice is by name: `list_models()` shows the models your sd-server can actually run (detected from its files using sd.cpp's documented encoder/VAE pairings, plus any you've loaded in its web UI). `generate_image(model="...")` switches to one; omit `model` to use whatever is loaded. Set `default_model` to have sdcpppal load one when sd-server starts empty.
+
 By default `generate_image` saves the full-resolution file *and* returns a JPEG preview as MCP image content, so chat clients that render tool images show it inline and vision models can look at the result. Pass `inline=false` (or set `inline_images = false` / `--no-inline`) for paths only.
 
 ## License

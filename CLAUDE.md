@@ -62,11 +62,19 @@ sd-server exposes three API families: `/v1/*` (OpenAI-style), `/sdapi/v1/*` (A11
 
 ### External sd-server lifecycle
 
-sdcpppal does **not** spawn or manage `sd-server`. It points at a running instance via `SDCPP_HOST`. Consequence: swapping the loaded model = restart `sd-server`. Same pattern as ollapal → ollama.
+sdcpppal does **not** spawn or manage `sd-server`. It points at a running instance via `SDCPP_HOST` and can switch models through the API (see below), but never starts, stops or configures the server itself. Same pattern as ollapal → ollama.
 
-### Single-model server
+### Model selection: named presets, never recipes
 
-Unlike Ollama, which can load multiple models on demand, sd-server loads **one** model at startup into VRAM. `get_current_model()` reports what's loaded; sdcpppal has no affordance to switch it from inside MCP.
+Current sd-server builds hold one model at a time but can switch per request: `img_gen` accepts `"model": {"recipe": <id>, "models": {<slot>: <file id>}}` (what the web UI sends; advertised as `generation_model_selection`). sd-server may also start with nothing loaded, and then `img_gen` returns `503 {"code": "model_not_loaded"}`.
+
+Recipes and slots are too much for an LLM, so sdcpppal exposes plain **preset names** (the main model file's stem) via `list_models()` and `generate_image(model=...)`. Presets come from, later winning:
+
+1. `_FAMILY_RULES`: per-family regexes for the diffusion model, text encoder, VAE and tokenizer, taken from sd.cpp's `docs/models/*.md`. A family is offered only when every required file is in `/sdcpp/v1/model-files` and the recipe is in `/sdcpp/v1/recipes`. Add a rule when adding support for a new family.
+2. Learned: whenever `/sdcpp/v1/models/status` reports `state: configured`, the recipe and files are saved to `$XDG_DATA_HOME/sdcpppal/models.json`. This trusts whatever the user loaded in the web UI.
+3. `config.toml` `[models.NAME]` tables.
+
+Switching reloads weights (seconds, not milliseconds), so the descriptions tell the model to omit `model` unless the user asks for one or nothing is loaded. On a switch, fields the caller left out are filled from the target recipe's `defaults` (`_apply_recipe_defaults`), mirroring the web UI. That's the one exception to the omit-unset-fields rule below: those values come from the server, not from sdcpppal. If nothing is loaded and `default_model` is configured, `generate_image` retries once with it; otherwise the error names the available presets.
 
 ### Output policy: files on disk + inline previews, XDG default, workspace opt-in
 
@@ -175,6 +183,11 @@ sdcpp_host = "http://localhost:1234"
 output_dir = "~/Pictures/sdcpppal"
 inline_images = true     # return previews as MCP image content
 inline_max_side = 1024   # px, longest side of the preview
+default_model = "z_image_turbo_int8_convrot"   # loaded when sd-server has none
+
+[models.my-anima]        # optional: pin a preset by hand
+recipe = "anima"
+models = { diffusion_model = "diffusion_models/Anthroblend-anima.safetensors", llm = "text_encoders/qwen3-0.6b-q8.gguf", vae = "vae/qwen_image_vae.safetensors" }
 ```
 
 CLI flags override config file values:
@@ -189,7 +202,8 @@ CLI flags override config file values:
 
 ## sd-server capabilities gotchas
 
-- `sd-server` is single-model — users restart it to swap models.
+- `sd-server` holds one model at a time; switching via `img_gen`'s `model` field reloads weights.
+- Job snapshots use epoch-ms timestamps on current builds.
 - `features.cancel_generating` is usually `false`; only queued jobs can be cancelled. Plan async-trio accordingly if we add one.
 - LoRA: `<lora:...>` prompt tags are intentionally unsupported — use the `lora` array.
 - Model-specific sampler/scheduler lists: always discover via `/sdcpp/v1/capabilities` rather than shipping a static list.
