@@ -68,10 +68,13 @@ _project_root: Path | None = None
 # Extra folders input images may be read from (config `input_dirs`). The
 # default output dir is always allowed too, so a generated image can be edited.
 _input_dirs: list[Path] = []
+# Folders this process has written images to: always readable, so an image
+# saved to e.g. ~/Desktop can be fed straight back in for editing.
+_written_dirs: set[Path] = set()
 
 
 def _allowed_input_roots() -> list[Path]:
-    roots = [_project_root] + list(_input_dirs)
+    roots = [_project_root] + list(_input_dirs) + sorted(_written_dirs)
     if _default_output_dir is not None:
         roots.append(_default_output_dir)
     return [r.resolve() for r in roots if r is not None]
@@ -149,6 +152,7 @@ def resolve_output_dir(requested: str | None) -> Path:
             root = _project_root or Path.cwd().resolve()
             out = (root / p).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    _written_dirs.add(out)
     return out
 
 

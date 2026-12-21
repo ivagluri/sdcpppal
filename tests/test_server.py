@@ -21,9 +21,20 @@ class TestValidatePath:
         S._project_root = None
         S._default_output_dir = None
         S._input_dirs = []
+        S._written_dirs.clear()
 
     def teardown_method(self, method):
         S._input_dirs = []
+        S._written_dirs.clear()
+
+    def test_folder_written_to_is_allowed(self, tmp_path, monkeypatch):
+        cwd = tmp_path / "cwd"
+        desk = tmp_path / "Desktop"
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        out = S.resolve_output_dir(str(desk))
+        (out / "corgi.png").write_bytes(b"x")
+        assert S._validate_path(str(desk / "corgi.png")) == (desk / "corgi.png").resolve()
 
     def test_inside_cwd_relative(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

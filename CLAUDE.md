@@ -98,7 +98,7 @@ Many clients (e.g. DeepSeek Harness) show tool-result images only to the model, 
 
 ### Path sandboxing
 
-`_validate_path` (adapted from ollapal) restricts **input image** file paths to an allow-list of roots: the current working directory, the default output dir (so a generated image can be edited next), and any `input_dirs` from `config.toml`. MCP clients like dsh run the server with CWD set to their profile dir, so without `input_dirs` the user's own files are out of reach.
+`_validate_path` (adapted from ollapal) restricts **input image** file paths to an allow-list of roots: the current working directory, the default output dir and every folder the process has written images to (`_written_dirs`, so a generated image can be edited next), and any `input_dirs` from `config.toml`. MCP clients like dsh run the server with CWD set to their profile dir, so without `input_dirs` the user's own files are out of reach.
 
 - expands `~` / `$VARS`, resolves relative paths under CWD
 - rejects paths that land outside every root after resolution (the error names `input_dirs`)
