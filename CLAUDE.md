@@ -74,6 +74,8 @@ Recipes and slots are too much for an LLM, so sdcpppal exposes plain **preset na
 2. `_FAMILY_RULES`: per-family regexes for the diffusion model, text encoder, VAE and tokenizer, taken from sd.cpp's `docs/models/*.md`. A family is offered only when every required file is in `/sdcpp/v1/model-files` and the recipe is in `/sdcpp/v1/recipes`. Add a rule when adding support for a new family.
 3. `config.toml` `[models.NAME]` tables (explicit user choice).
 
+Each listed model carries `edits: true/false` (`_can_edit`, matched on the recipe id per sd.cpp's docs: Flux.2/3, Qwen Image 2.x, `*-edit`, Kontext) so the LLM knows where `ref_images` instruction edits work. Plain Krea 2 presets are `false`: Krea edits need the separate `krea2-*-edit` recipe.
+
 A preset counts as loaded only when the server's files match it exactly (`_is_loaded`), so naming a model that's loaded with different files switches it to the preset's files.
 
 Switching reloads weights (seconds, not milliseconds), so the descriptions tell the model to omit `model` unless the user asks for one or nothing is loaded. On a switch, fields the caller left out are filled from the target recipe's `defaults` (`_apply_recipe_defaults`), mirroring the web UI. That's the one exception to the omit-unset-fields rule below: those values come from the server, not from sdcpppal. If nothing is loaded and `default_model` is configured, `generate_image` retries once with it; otherwise the error names the available presets.

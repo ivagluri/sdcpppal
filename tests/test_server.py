@@ -687,7 +687,7 @@ class TestModelPresets:
         out = r.structuredContent
         assert out["loaded"] == "z_image_turbo"
         assert out["models"] == [{
-            "name": "z_image_turbo", "family": "Z-Image Turbo", "loaded": True,
+            "name": "z_image_turbo", "family": "Z-Image Turbo", "loaded": True, "edits": False,
             "default_size": "1024x1024", "default_steps": 9,
         }]
         assert "z_image_turbo" in S._load_learned()
@@ -1024,3 +1024,12 @@ class TestOnDemandStart:
                             [sys.executable, "-c", "import sys; print('GPU busy'); sys.exit(3)"])
         out = _out(await _call("generate_image", {"prompt": "x"}))
         assert "cannot reach sd-server" in out["error"] and "GPU busy" in out["error"]
+
+
+def test_can_edit_flags_by_recipe():
+    for r in ("flux3-klein", "flux3-klein-base", "qwen-image-21", "qwen-image-21-turbo",
+              "krea2-turbo-edit", "qwen-image-edit-2511", "flux1-kontext"):
+        assert S._can_edit(r), r
+    for r in ("z-image-turbo", "anima", "krea2-turbo", "krea2-raw", "qwen-image",
+              "moss-image-base", "sd1-checkpoint", ""):
+        assert not S._can_edit(r), r

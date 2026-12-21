@@ -652,10 +652,26 @@ def _resolve_model_name(query: str, catalog: dict[str, Any]) -> tuple[str | None
     )
 
 
+# Recipes whose models take ref_images as an edit instruction ("make her
+# shirt pink"), per sd.cpp's docs/models/*.md. sd-server doesn't advertise
+# this per recipe, so it's matched on the recipe id. Krea 2 edits only via its
+# separate krea2-*-edit recipes, which the plain Krea presets don't load.
+_EDIT_RECIPE_RE = re.compile(r"^(flux2|flux3|qwen-image-2)|edit|kontext")
+
+
+def _can_edit(recipe: str) -> bool:
+    return bool(_EDIT_RECIPE_RE.search(recipe or ""))
+
+
 def _describe_preset(name: str, p: dict[str, Any], current: str | None) -> dict[str, Any]:
     info = p["recipe_info"]
     d = info.get("defaults") or {}
-    out: dict[str, Any] = {"name": name, "family": info.get("name") or p["recipe"], "loaded": False}
+    out: dict[str, Any] = {
+        "name": name,
+        "family": info.get("name") or p["recipe"],
+        "loaded": False,
+        "edits": _can_edit(p["recipe"]),
+    }
     if d.get("width") and d.get("height"):
         out["default_size"] = f"{d['width']}x{d['height']}"
     if d.get("steps"):
@@ -971,9 +987,9 @@ async def generate_image(
         ref_images: Reference images for instruction-based editing and
                     composition ("make her hair red", "put this character in
                     that scene"): pass the image path(s) here and describe the
-                    change in prompt. Needs an edit-capable model such as
-                    Flux.2 Klein (see list_models()). Same accepted forms as
-                    init_image.
+                    change in prompt. Needs a model with `edits: true` in
+                    list_models(); switch to one if the loaded model can't
+                    edit. Same accepted forms as init_image.
         control_strength: ControlNet strength (default 0.9 server-side).
         lora: List of {path, multiplier, is_high_noise} dicts. Paths are
             forwarded to sd-server verbatim (not sandboxed to CWD like
@@ -1213,6 +1229,9 @@ async def list_models() -> dict[str, Any]:
     Pass a name as generate_image's `model` only when the user asks for that
     model or when nothing is loaded; otherwise omit `model` and the loaded
     one is used. Only models whose files exist on the server are listed.
+    `edits: true` marks models that can edit an image from an instruction
+    (pass it in generate_image's ref_images); the others only make new images
+    or do loose img2img via init_image.
     """
     try:
         catalog = await _model_catalog()

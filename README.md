@@ -142,7 +142,7 @@ inline_max_side = 1024   # px, longest side of the preview
 input_dirs = ["~/Pictures"]   # extra folders input/reference images may come from
 ```
 
-Input images (`init_image`, `ref_images`, ...) can come from the working directory, the default output dir, or `input_dirs`. MCP clients often start the server in their own data folder, so add the folders you keep images in. To edit an image ("make the coat red"), pass it in `ref_images` with an edit-capable model such as Flux.2 Klein.
+Input images (`init_image`, `ref_images`, ...) can come from the working directory, the default output dir, or `input_dirs`. MCP clients often start the server in their own data folder, so add the folders you keep images in. To edit an image ("make the coat red"), pass it in `ref_images` with a model that `list_models()` marks `edits: true` (e.g. FLUX.3 Klein, Qwen Image 2.1).
 
 Model choice is by name: `list_models()` shows the models your sd-server can actually run (detected from its files using sd.cpp's documented encoder/VAE pairings, plus any you've loaded in its web UI). `generate_image(model="...")` switches to one; omit `model` to use whatever is loaded. Set `default_model` to have sdcpppal load one when sd-server starts empty.
 
