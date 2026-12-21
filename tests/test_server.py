@@ -19,6 +19,11 @@ from sdcpppal import server as S
 class TestValidatePath:
     def setup_method(self, method):
         S._project_root = None
+        S._default_output_dir = None
+        S._input_dirs = []
+
+    def teardown_method(self, method):
+        S._input_dirs = []
 
     def test_inside_cwd_relative(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
@@ -30,12 +35,12 @@ class TestValidatePath:
         sub = tmp_path / "sub"
         sub.mkdir()
         monkeypatch.chdir(sub)
-        with pytest.raises(ValueError, match="outside project directory"):
+        with pytest.raises(ValueError, match="outside the folders"):
             S._validate_path("../secret.png")
 
     def test_absolute_outside_blocked(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
-        with pytest.raises(ValueError, match="outside project directory"):
+        with pytest.raises(ValueError, match="outside the folders"):
             S._validate_path("/etc/passwd")
 
     def test_symlink_to_absolute_outside_blocked(self, tmp_path, monkeypatch):
@@ -49,6 +54,43 @@ class TestValidatePath:
                 S._validate_path("link.png")
         finally:
             outside.unlink(missing_ok=True)
+
+    def test_configured_input_dir_allowed(self, tmp_path, monkeypatch):
+        cwd = tmp_path / "cwd"
+        vault = tmp_path / "vault"
+        cwd.mkdir()
+        vault.mkdir()
+        (vault / "rex.png").write_bytes(b"x")
+        monkeypatch.chdir(cwd)
+        with pytest.raises(ValueError, match="input_dirs"):
+            S._validate_path(str(vault / "rex.png"))
+        S._input_dirs = [vault.resolve()]
+        assert S._validate_path(str(vault / "rex.png")) == (vault / "rex.png").resolve()
+
+    def test_default_output_dir_allowed(self, tmp_path, monkeypatch):
+        cwd = tmp_path / "cwd"
+        outputs = tmp_path / "outputs"
+        cwd.mkdir()
+        outputs.mkdir()
+        (outputs / "made.png").write_bytes(b"x")
+        monkeypatch.chdir(cwd)
+        S._default_output_dir = outputs
+        assert S._validate_path(str(outputs / "made.png")) == (outputs / "made.png").resolve()
+
+    def test_tilde_expanded(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        (tmp_path / "pics").mkdir()
+        (tmp_path / "pics" / "a.png").write_bytes(b"x")
+        monkeypatch.chdir(tmp_path / "pics")
+        assert S._validate_path("~/pics/a.png") == (tmp_path / "pics" / "a.png").resolve()
+
+    def test_sibling_prefix_not_allowed(self, tmp_path, monkeypatch):
+        (tmp_path / "vault").mkdir()
+        (tmp_path / "vault-evil").mkdir()
+        (tmp_path / "vault-evil" / "x.png").write_bytes(b"x")
+        monkeypatch.chdir(tmp_path / "vault")
+        with pytest.raises(ValueError):
+            S._validate_path(str(tmp_path / "vault-evil" / "x.png"))
 
 
 # ─────────────────────────────────────────────────────────────────────────────

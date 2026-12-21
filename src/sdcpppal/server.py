@@ -65,31 +65,48 @@ _UNSET_GUIDANCE_FIELDS = {"img_cfg"}
 # ─────────────────────────────────────────────────────────────────────────────
 
 _project_root: Path | None = None
+# Extra folders input images may be read from (config `input_dirs`). The
+# default output dir is always allowed too, so a generated image can be edited.
+_input_dirs: list[Path] = []
+
+
+def _allowed_input_roots() -> list[Path]:
+    roots = [_project_root] + list(_input_dirs)
+    if _default_output_dir is not None:
+        roots.append(_default_output_dir)
+    return [r.resolve() for r in roots if r is not None]
+
+
+def _within(path: Path, roots: list[Path]) -> bool:
+    return any(path == r or path.is_relative_to(r) for r in roots)
 
 
 def _validate_path(path: str) -> Path:
-    """Ensure `path` stays inside the project root. Blocks .. and symlink escapes."""
+    """Ensure `path` stays inside an allowed root. Blocks .. and symlink escapes.
+
+    Allowed roots: the project root (CWD), the default output dir, and any
+    configured `input_dirs`. Relative paths resolve against the project root.
+    """
     global _project_root
     if _project_root is None:
         _project_root = Path.cwd().resolve()
+    roots = _allowed_input_roots()
 
-    target = Path(path)
-    if target.is_absolute():
-        resolved = target.resolve()
-    else:
-        resolved = (_project_root / path).resolve()
+    target = Path(os.path.expandvars(os.path.expanduser(path)))
+    original = target if target.is_absolute() else _project_root / target
+    resolved = original.resolve()
 
-    try:
-        resolved.relative_to(_project_root)
-    except ValueError:
-        raise ValueError(f"Path '{path}' resolves outside project directory")
+    if not _within(resolved, roots):
+        allowed = ", ".join(str(r) for r in roots)
+        raise ValueError(
+            f"Path '{path}' is outside the folders input images may come from ({allowed}). "
+            "Add its folder to input_dirs in ~/.config/sdcpppal/config.toml."
+        )
 
-    original = _project_root / path if not target.is_absolute() else target
     if original.is_symlink():
         link_target = original.readlink()
-        if link_target.is_absolute():
-            if not str(link_target.resolve()).startswith(str(_project_root) + os.sep):
-                raise ValueError(f"Path '{path}' is a symlink pointing outside project")
+        if link_target.is_absolute() and not _within(link_target.resolve(), roots):
+            raise ValueError(f"Path '{path}' is a symlink pointing outside the allowed folders")
 
     return resolved
 
@@ -940,11 +957,19 @@ async def generate_image(
         scheduler: Scheduler name (e.g. "karras", "discrete"). See list_schedulers().
         clip_skip: CLIP skip layer count (-1 = model default).
         strength: img2img/inpaint denoising strength (0.0-1.0) when init_image is set.
-        init_image: Input image for img2img. File path (sandboxed to CWD) OR
-                    base64 string OR data URL (data:image/...;base64,...).
+        init_image: Input image for img2img. ABSOLUTE file path OR base64
+                    string OR data URL (data:image/...;base64,...). Paths may
+                    be in the server's default output dir (so you can rework
+                    an image you just generated) or the configured input
+                    folders.
         mask_image: Mask image for inpainting. Same accepted forms as init_image.
         control_image: ControlNet conditioning image.
-        ref_images: Reference images (e.g. for Qwen-Image-Edit).
+        ref_images: Reference images for instruction-based editing and
+                    composition ("make her hair red", "put this character in
+                    that scene"): pass the image path(s) here and describe the
+                    change in prompt. Needs an edit-capable model such as
+                    Flux.2 Klein (see list_models()). Same accepted forms as
+                    init_image.
         control_strength: ControlNet strength (default 0.9 server-side).
         lora: List of {path, multiplier, is_high_noise} dicts. Paths are
             forwarded to sd-server verbatim (not sandboxed to CWD like
@@ -1286,7 +1311,7 @@ def _load_config() -> dict:
 def main() -> None:
     global _project_root, _sdcpp_host, _default_output_dir
     global _inline_default, _inline_max_side, _default_model, _config_models
-    global _start_command, _start_timeout
+    global _start_command, _start_timeout, _input_dirs
 
     logging.basicConfig(
         level=logging.INFO,
@@ -1365,9 +1390,15 @@ def main() -> None:
     elif config.get("inline_max_side"):
         _inline_max_side = int(config["inline_max_side"])
     _project_root = Path.cwd().resolve()
+    _input_dirs = [
+        Path(os.path.expandvars(os.path.expanduser(str(d)))).resolve()
+        for d in (config.get("input_dirs") or [])
+    ]
 
     logger.info("sd-server host: %s", _sdcpp_host)
     logger.info("default output dir: %s", _default_output_dir)
+    if _input_dirs:
+        logger.info("extra input dirs: %s", ", ".join(map(str, _input_dirs)))
     logger.info("project root (sandbox): %s", _project_root)
     if _start_command:
         logger.info("on-demand start command: %s", _start_command)

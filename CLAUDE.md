@@ -98,11 +98,11 @@ Many clients (e.g. DeepSeek Harness) show tool-result images only to the model, 
 
 ### Path sandboxing
 
-`_validate_path` (copied from ollapal) restricts **input image** file paths to the current working directory:
+`_validate_path` (adapted from ollapal) restricts **input image** file paths to an allow-list of roots: the current working directory, the default output dir (so a generated image can be edited next), and any `input_dirs` from `config.toml`. MCP clients like dsh run the server with CWD set to their profile dir, so without `input_dirs` the user's own files are out of reach.
 
-- resolves relative paths under CWD
-- rejects paths that escape CWD after resolution
-- rejects symlinks whose absolute target is outside CWD
+- expands `~` / `$VARS`, resolves relative paths under CWD
+- rejects paths that land outside every root after resolution (the error names `input_dirs`)
+- rejects symlinks whose absolute target is outside every root
 
 Applies to `init_image`, `mask_image`, `control_image`, and each element of `ref_images`. Does **not** apply to `lora[].path` — LoRA paths are forwarded to `sd-server` verbatim because the common case is a shared model store (e.g. `/tank/ml/models/loras/...`) living outside any workspace. Access to a given LoRA is governed by what the `sd-server` process can read on its own filesystem; sdcpppal is a passthrough on this field by design. If you want tighter control, configure `sd-server` itself (directory flags, filesystem perms, container mounts) rather than expecting sdcpppal to gate it.
 
@@ -192,6 +192,7 @@ inline_max_side = 1024   # px, longest side of the preview
 default_model = "z_image_turbo_int8_convrot"   # loaded when sd-server has none
 start_command = ["ssh", "linuxbox", "~/llm/sdcpp.sh start"]   # run when sd-server isn't reachable
 start_timeout = 150      # seconds to wait for start_command
+input_dirs = ["~/Pictures", "~/Documents/vault"]   # extra folders input images may come from
 
 [models.my-anima]        # optional: pin a preset by hand
 recipe = "anima"
