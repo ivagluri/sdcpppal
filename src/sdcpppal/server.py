@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 from dotenv import load_dotenv
 from fastmcp import Context, FastMCP
-from fastmcp.tools.tool import ToolResult
+from fastmcp.tools import ToolResult
 from mcp.types import ImageContent, TextContent, ToolAnnotations
 
 from sdcpppal import __version__
@@ -507,7 +507,7 @@ async def generate_image(
     timeout: float = DEFAULT_POLL_TIMEOUT,
     inline: bool | None = None,
     ctx: Context | None = None,
-) -> ToolResult:
+) -> ToolResult | dict[str, Any]:
     """Generate image(s) from a prompt via stable-diffusion.cpp.
 
     Submits a job to the running sd-server, polls until completion, writes
