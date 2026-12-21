@@ -68,11 +68,13 @@ sdcpppal does **not** spawn or manage `sd-server`. It points at a running instan
 
 Current sd-server builds hold one model at a time but can switch per request: `img_gen` accepts `"model": {"recipe": <id>, "models": {<slot>: <file id>}}` (what the web UI sends; advertised as `generation_model_selection`). sd-server may also start with nothing loaded, and then `img_gen` returns `503 {"code": "model_not_loaded"}`.
 
-Recipes and slots are too much for an LLM, so sdcpppal exposes plain **preset names** (the main model file's stem) via `list_models()` and `generate_image(model=...)`. Presets come from, later winning:
+Recipes and slots are too much for an LLM, so sdcpppal exposes plain **preset names** (the main model file's stem) via `list_models()` and `generate_image(model=...)`. `model` also takes loose references ("z image", "krea", "anima"), matched against name, family and recipe id ignoring case and punctuation, when exactly one preset fits (`_resolve_model_name`). Presets come from, later winning:
 
-1. `_FAMILY_RULES`: per-family regexes for the diffusion model, text encoder, VAE and tokenizer, taken from sd.cpp's `docs/models/*.md`. A family is offered only when every required file is in `/sdcpp/v1/model-files` and the recipe is in `/sdcpp/v1/recipes`. Add a rule when adding support for a new family.
-2. Learned: whenever `/sdcpp/v1/models/status` reports `state: configured`, the recipe and files are saved to `$XDG_DATA_HOME/sdcpppal/models.json`. This trusts whatever the user loaded in the web UI.
-3. `config.toml` `[models.NAME]` tables.
+1. Learned: whenever `/sdcpp/v1/models/status` reports `state: configured`, the recipe and files are saved to `$XDG_DATA_HOME/sdcpppal/models.json`. This fills gaps for families without a rule, but whatever was loaded isn't necessarily right (e.g. Krea 2 once loaded with the Qwen Image VAE), so it ranks lowest.
+2. `_FAMILY_RULES`: per-family regexes for the diffusion model, text encoder, VAE and tokenizer, taken from sd.cpp's `docs/models/*.md`. A family is offered only when every required file is in `/sdcpp/v1/model-files` and the recipe is in `/sdcpp/v1/recipes`. Add a rule when adding support for a new family.
+3. `config.toml` `[models.NAME]` tables (explicit user choice).
+
+A preset counts as loaded only when the server's files match it exactly (`_is_loaded`), so naming a model that's loaded with different files switches it to the preset's files.
 
 Switching reloads weights (seconds, not milliseconds), so the descriptions tell the model to omit `model` unless the user asks for one or nothing is loaded. On a switch, fields the caller left out are filled from the target recipe's `defaults` (`_apply_recipe_defaults`), mirroring the web UI. That's the one exception to the omit-unset-fields rule below: those values come from the server, not from sdcpppal. If nothing is loaded and `default_model` is configured, `generate_image` retries once with it; otherwise the error names the available presets.
 

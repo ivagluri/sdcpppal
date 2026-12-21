@@ -716,7 +716,7 @@ class TestModelPresets:
         assert out["loaded"] is True and out["preset"] == "z_image_turbo"
 
 
-# The file ids on the maintainer's box at the time of writing, plus the
+# File ids from a real sd-server model dir at the time of writing, plus the
 # recipes they map to per sd.cpp's docs/models/*.md.
 REAL_FILES = [
     ("checkpoints", "checkpoints/v1-5-pruned-emaonly.safetensors"),
@@ -785,3 +785,96 @@ class TestFamilyDetection:
     def test_unknown_recipe_on_server_skipped(self):
         files = [{"category": c, "id": i} for c, i in REAL_FILES]
         assert S._detect_presets(files, {"anima": {}}).keys() == {"Anthroblend-anima"}
+
+
+def _catalog(**presets):
+    return {
+        "current": None, "current_models": {},
+        "presets": {n: {"recipe": r, "models": {}, "recipe_info": {"name": fam}}
+                    for n, (r, fam) in presets.items()},
+    }
+
+
+class TestResolveModelName:
+    cat = _catalog(
+        z_image_turbo_int8_convrot=("z-image-turbo", "Z-Image Turbo"),
+        krea2_turbo_int8_convrot=("krea2-turbo", "Krea 2 Turbo"),
+        **{"Anthroblend-anima": ("anima", "Anima")},
+        **{"flux3-image-klein-Q8_0": ("flux3-klein", "FLUX.3 Image Klein")},
+    )
+
+    @pytest.mark.parametrize("query,expected", [
+        ("z_image_turbo_int8_convrot", "z_image_turbo_int8_convrot"),
+        ("z image", "z_image_turbo_int8_convrot"),
+        ("Z-Image Turbo", "z_image_turbo_int8_convrot"),
+        ("krea", "krea2_turbo_int8_convrot"),
+        ("Krea 2", "krea2_turbo_int8_convrot"),
+        ("anima", "Anthroblend-anima"),
+        ("ANTHROBLEND", "Anthroblend-anima"),
+        ("flux", "flux3-image-klein-Q8_0"),
+        ("klein", "flux3-image-klein-Q8_0"),
+    ])
+    def test_loose_matches(self, query, expected):
+        assert S._resolve_model_name(query, self.cat) == (expected, None)
+
+    def test_ambiguous(self):
+        name, err = S._resolve_model_name("turbo", self.cat)
+        assert name is None and "matches several models" in err and "krea2_turbo_int8_convrot" in err
+
+    def test_unknown(self):
+        name, err = S._resolve_model_name("midjourney", self.cat)
+        assert name is None and "unknown model 'midjourney'" in err
+
+    def test_exact_family_beats_substring(self):
+        cat = _catalog(a=("z-image", "Z-Image"), b=("z-image-turbo", "Z-Image Turbo"))
+        assert S._resolve_model_name("z-image", cat) == ("a", None)
+        assert S._resolve_model_name("z image turbo", cat) == ("b", None)
+
+
+KREA_LEARNED = {
+    "diffusion_model": "diffusion_models/krea2_turbo.safetensors",
+    "llm": "text_encoders/qwen3vl_4b.safetensors",
+    "vae": "vae/qwen_image_vae.safetensors",
+}
+KREA_DOCS = {**KREA_LEARNED, "vae": "vae/wan_2.1_vae.safetensors"}
+
+
+@pytest.mark.asyncio
+class TestDocsBeatLearned:
+    @pytest.fixture
+    def krea_sd(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        monkeypatch.setattr(S, "_config_models", {})
+        monkeypatch.setattr(S, "_default_model", None)
+        monkeypatch.setattr(S, "_default_output_dir", tmp_path / "out")
+        recipes = RECIPES + [{"id": "krea2-turbo", "name": "Krea 2 Turbo",
+                              "defaults": {"cfg_scale": 1, "steps": 8}}]
+        sd = FakeSd(loaded=("krea2-turbo", KREA_LEARNED), files=list(KREA_DOCS.values()) + [KREA_LEARNED["vae"]])
+
+        async def get(path):
+            if path == "/sdcpp/v1/recipes":
+                return {"recipes": recipes}
+            if path == "/sdcpp/v1/model-files":
+                cats = {"diffusion_models": "diffusion_models", "text_encoders": "text_encoders", "vae": "vae"}
+                return {"files": [{"id": f, "category": cats[f.split("/")[0]]} for f in sd.files]}
+            return await sd.get(path)
+
+        monkeypatch.setattr(S, "_get_json", get)
+        monkeypatch.setattr(S, "_post_json", sd.post)
+        return sd
+
+    async def test_docs_combo_listed_and_wrong_vae_not_loaded(self, krea_sd):
+        out = (await _call("list_models", {})).structuredContent
+        (krea,) = out["models"]
+        assert krea["name"] == "krea2_turbo" and krea["loaded"] is False
+        assert out["loaded"] is None and "differ" in out["note"]
+
+    async def test_same_name_wrong_files_switches_to_docs_combo(self, krea_sd, tmp_path):
+        r = await _call("generate_image", {"prompt": "x", "model": "krea", "inline": False,
+                                           "output_dir": str(tmp_path)})
+        assert r.structuredContent["model"] == "krea2_turbo"
+        assert krea_sd.bodies[-1]["model"] == {"recipe": "krea2-turbo", "models": KREA_DOCS}
+        # Now loaded with the docs files: a second call doesn't switch again.
+        await _call("generate_image", {"prompt": "x", "model": "krea", "inline": False,
+                                       "output_dir": str(tmp_path)})
+        assert "model" not in krea_sd.bodies[-1]

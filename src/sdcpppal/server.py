@@ -398,11 +398,12 @@ def _inline_preview(data: bytes, max_side: int) -> tuple[str, str]:
 # Recipe slots only name a file *category*, so which text encoder / VAE goes
 # with which diffusion model can't be derived safely from filenames. Instead
 # sdcpppal builds presets from three sources, later ones winning:
-#   1. built-in family rules taken from sd.cpp's per-model docs (_FAMILY_RULES),
+#   1. combinations learned from sd-server whenever it reports a configured
+#      model (e.g. one loaded in its web UI). These fill gaps for families
+#      without a rule, but whatever was loaded is not necessarily right;
+#   2. built-in family rules taken from sd.cpp's per-model docs (_FAMILY_RULES),
 #      offered only when every required file is on the server;
-#   2. combinations learned from sd-server whenever it reports a configured
-#      model (e.g. one loaded in its web UI);
-#   3. presets pinned in config.toml under [models.NAME].
+#   3. presets pinned in config.toml under [models.NAME] (explicit choice).
 # Presets are named after the main model file's stem. Callers only see names.
 
 _PRIMARY_SLOTS = ("diffusion_model", "checkpoint", "model")
@@ -557,10 +558,12 @@ def _learn_from_status(status: dict[str, Any]) -> str | None:
 async def _model_catalog() -> dict[str, Any]:
     """Usable presets, filtered to what sd-server can actually load right now.
 
-    Returns {"current": name|None, "presets": {name: {recipe, models, recipe_info}}}.
+    Returns {"current": name|None, "current_models": {slot: file},
+    "presets": {name: {recipe, models, recipe_info}}}.
     """
     status = await _get_json("/sdcpp/v1/models/status")
     current = _learn_from_status(status)
+    current_models = dict(status.get("models") or {}) if current else {}
     files_resp, recipes_resp = await asyncio.gather(
         _get_json("/sdcpp/v1/model-files"), _get_json("/sdcpp/v1/recipes")
     )
@@ -568,20 +571,66 @@ async def _model_catalog() -> dict[str, Any]:
     have = {f.get("id") for f in files}
     recipes = {r.get("id"): r for r in recipes_resp.get("recipes") or []}
     presets: dict[str, dict[str, Any]] = {}
-    candidates = {**_detect_presets(files, recipes), **_load_learned(), **_config_models}
+    candidates = {**_load_learned(), **_detect_presets(files, recipes), **_config_models}
     for name, p in candidates.items():
         recipe = recipes.get(p.get("recipe"))
         models = p.get("models") or {}
         if not recipe or not models or not all(v in have for v in models.values()):
             continue
         presets[name] = {"recipe": p["recipe"], "models": dict(models), "recipe_info": recipe}
-    return {"current": current, "presets": presets}
+    return {"current": current, "current_models": current_models, "presets": presets}
+
+
+def _is_loaded(name: str, catalog: dict[str, Any]) -> bool:
+    """True when `name` is loaded with exactly the preset's files."""
+    preset = catalog["presets"].get(name)
+    return (
+        preset is not None
+        and name == catalog["current"]
+        and preset["models"] == catalog.get("current_models")
+    )
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def _resolve_model_name(query: str, catalog: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Map a casual model reference ("z image", "krea", "Anima") to a preset name.
+
+    Exact names win; otherwise the query is matched against each preset's
+    name, family and recipe id with case, spaces and punctuation ignored.
+    Returns (name, None) or (None, error message).
+    """
+    presets = catalog["presets"]
+    if query in presets:
+        return query, None
+    q = _norm(query)
+    if not q:
+        return None, f"empty model name. {_model_names_hint(catalog)}"
+
+    def keys(name: str) -> list[str]:
+        p = presets[name]
+        return [_norm(name), _norm(p["recipe_info"].get("name") or ""), _norm(p["recipe"])]
+
+    exact = [n for n in presets if q in keys(n)]
+    if len(exact) == 1:
+        return exact[0], None
+    hits = exact or [n for n in presets if any(q in k for k in keys(n) if k)]
+    if len(hits) == 1:
+        return hits[0], None
+    if not hits:
+        return None, f"unknown model '{query}'. {_model_names_hint(catalog)}"
+    return None, (
+        f"'{query}' matches several models: {', '.join(sorted(hits))}. "
+        "Ask the user which one, or pass the exact name."
+    )
 
 
 def _describe_preset(name: str, p: dict[str, Any], current: str | None) -> dict[str, Any]:
     info = p["recipe_info"]
     d = info.get("defaults") or {}
-    out: dict[str, Any] = {"name": name, "family": info.get("name") or p["recipe"], "loaded": name == current}
+    out: dict[str, Any] = {"name": name, "family": info.get("name") or p["recipe"], "loaded": False}
     if d.get("width") and d.get("height"):
         out["default_size"] = f"{d['width']}x{d['height']}"
     if d.get("steps"):
@@ -839,8 +888,10 @@ async def generate_image(
         output_format: "png", "jpeg", or "webp".
         output_compression: 0-100 for jpeg/webp.
         timeout: Max seconds to wait for the job to complete.
-        model: Model name from list_models(). Omit to use whatever sd-server
-               has loaded (the normal case). Naming a different model makes
+        model: Model from list_models(): its exact name, or a loose reference
+               like "z image", "krea" or "anima" when that fits exactly one
+               model. Omit to use whatever sd-server has loaded (the normal
+               case). Naming a different model makes
                sd-server swap weights, which is slow: only do it when the
                user asks for that model, or when nothing is loaded.
         inline: Return the images inline as image content (default: on,
@@ -897,13 +948,18 @@ async def generate_image(
 
     switched_to: str | None = None
 
-    async def _select(name: str, catalog: dict[str, Any]) -> str | None:
+    resolved_model: str | None = None
+
+    async def _select(query: str, catalog: dict[str, Any]) -> str | None:
         """Attach a model switch to body. Returns an error string or None."""
-        nonlocal switched_to
-        preset = catalog["presets"].get(name)
-        if preset is None:
-            return f"unknown model '{name}'. {_model_names_hint(catalog)}"
-        if name != catalog["current"]:
+        nonlocal switched_to, resolved_model
+        name, err = _resolve_model_name(query, catalog)
+        if err:
+            return err
+        assert name is not None
+        resolved_model = name
+        preset = catalog["presets"][name]
+        if not _is_loaded(name, catalog):
             body["model"] = {"recipe": preset["recipe"], "models": preset["models"]}
             _apply_recipe_defaults(body, preset["recipe_info"].get("defaults") or {})
             switched_to = name
@@ -992,7 +1048,7 @@ async def generate_image(
     duration = _job_duration_seconds(job)
 
     meta = {
-        "model": switched_to or model,
+        "model": switched_to or resolved_model or model,
         "paths": [str(p) for p in paths],
         "count": len(paths),
         "job_id": job_id,
@@ -1064,10 +1120,18 @@ async def list_models() -> dict[str, Any]:
         return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
     except httpx.HTTPStatusError as e:
         return {"error": f"HTTP {e.response.status_code}: {e.response.text[:200]}"}
-    models = [
-        _describe_preset(n, p, catalog["current"]) for n, p in sorted(catalog["presets"].items())
-    ]
-    out: dict[str, Any] = {"loaded": catalog["current"], "models": models}
+    models = []
+    for n, p in sorted(catalog["presets"].items()):
+        d = _describe_preset(n, p, catalog["current"])
+        d["loaded"] = _is_loaded(n, catalog)
+        models.append(d)
+    loaded = next((m["name"] for m in models if m["loaded"]), None)
+    out: dict[str, Any] = {"loaded": loaded, "models": models}
+    if catalog["current"] and not loaded:
+        out["note"] = (
+            f"sd-server has '{catalog['current']}' loaded with files that differ from "
+            "the listed preset; naming a model switches to the listed files."
+        )
     if not models:
         out["hint"] = _model_names_hint(catalog)
     return out
