@@ -119,6 +119,10 @@ Per `examples/server/api.md` "Optional Field Semantics":
 
 `_build_request_body` follows this rule — it only adds a field when the caller passed a non-`None` value. `test_unset_sampler_fields_omitted` and `test_img_cfg_not_synthesized` enforce this.
 
+### On-demand start (`start_command`)
+
+Optional and off by default. When a request can't even *connect* to sd-server (`ConnectError`/`ConnectTimeout`), `_request` runs `start_command` once (serialized by `_start_lock`), waits for `/sdcpp/v1/capabilities` to answer, then retries. Exit 3 from the command means "can't start right now" and is reported as such; any other failure surfaces as "cannot reach sd-server: ...". Read errors, timeouts during a job, and HTTP errors never trigger a start. Read-only tools use `READONLY_TOOL_TIMEOUT` (200 s) so a cold start fits. Pair it with sd-server's `--weight-residency-ttl` so idle weights unload while the server stays up.
+
 ### Async job polling
 
 `_poll_job` pulls `/sdcpp/v1/jobs/{id}` every 500ms (default). Terminal states: `completed | failed | cancelled`. It reports status transitions via `ctx.info` and elapsed-vs-timeout via `ctx.report_progress`. Newer sd-server builds expose a `progress` object (`completed`/`total`/`stage`/`elapsed_ms`) and epoch-**ms** `started`/`completed` timestamps; `_job_duration_seconds` handles both old and new.
@@ -186,6 +190,8 @@ output_dir = "~/Pictures/sdcpppal"
 inline_images = true     # return previews as MCP image content
 inline_max_side = 1024   # px, longest side of the preview
 default_model = "z_image_turbo_int8_convrot"   # loaded when sd-server has none
+start_command = ["ssh", "linuxbox", "~/llm/sdcpp.sh start"]   # run when sd-server isn't reachable
+start_timeout = 150      # seconds to wait for start_command
 
 [models.my-anima]        # optional: pin a preset by hand
 recipe = "anima"

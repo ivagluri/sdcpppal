@@ -878,3 +878,96 @@ class TestDocsBeatLearned:
         await _call("generate_image", {"prompt": "x", "model": "krea", "inline": False,
                                        "output_dir": str(tmp_path)})
         assert "model" not in krea_sd.bodies[-1]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# On-demand start (start_command)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class FlakyClient:
+    """Refuses connections until `up` is set; then answers every request with {}."""
+
+    def __init__(self):
+        self.up = False
+        self.requests = 0
+
+    async def request(self, method, path, **kw):
+        import httpx
+
+        self.requests += 1
+        if not self.up:
+            raise httpx.ConnectError("Connection refused")
+        return httpx.Response(200, json={"ok": True}, request=httpx.Request(method, "http://sd" + path))
+
+    async def get(self, path, **kw):
+        return await self.request("GET", path, **kw)
+
+
+@pytest.mark.asyncio
+class TestOnDemandStart:
+    @pytest.fixture
+    def flaky(self, monkeypatch, tmp_path):
+        import sys
+
+        client = FlakyClient()
+
+        async def get_client():
+            return client
+
+        monkeypatch.setattr(S, "get_client", get_client)
+        marker = tmp_path / "started"
+        # The "start command": records it ran, then "starts" the server.
+        monkeypatch.setattr(S, "_start_command", [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"])
+        async def answers():  # "up" once the start command has run
+            client.up = marker.exists()
+            return client.up
+
+        monkeypatch.setattr(S, "_answers", answers)
+        return client, marker
+
+    async def test_starts_then_retries(self, flaky):
+        client, marker = flaky
+        assert await S._get_json("/sdcpp/v1/capabilities") == {"ok": True}
+        assert marker.exists()
+        assert client.requests == 2  # refused, then retried after the start
+
+    async def test_no_start_command_raises_original(self, flaky, monkeypatch):
+        import httpx
+
+        monkeypatch.setattr(S, "_start_command", None)
+        with pytest.raises(httpx.ConnectError, match="Connection refused"):
+            await S._get_json("/x")
+
+    async def test_exit_3_reports_busy(self, flaky, monkeypatch):
+        import httpx
+        import sys
+
+        monkeypatch.setattr(S, "_start_command",
+                            [sys.executable, "-c", "import sys; print('GPU 1 has only 900 MiB free'); sys.exit(3)"])
+        with pytest.raises(httpx.ConnectError, match="can't be started right now: GPU 1 has only 900 MiB free"):
+            await S._get_json("/x")
+
+    async def test_other_failure_reports_exit_code(self, flaky, monkeypatch):
+        import httpx
+        import sys
+
+        monkeypatch.setattr(S, "_start_command", [sys.executable, "-c", "import sys; print('boom'); sys.exit(1)"])
+        with pytest.raises(httpx.ConnectError, match=r"start command failed \(exit 1\): boom"):
+            await S._get_json("/x")
+
+    async def test_missing_command_reported(self, flaky, monkeypatch):
+        import httpx
+
+        monkeypatch.setattr(S, "_start_command", ["/nonexistent/sdcpp-start"])
+        with pytest.raises(httpx.ConnectError, match="could not run"):
+            await S._get_json("/x")
+
+    async def test_generate_image_surfaces_start_failure(self, flaky, monkeypatch, tmp_path):
+        import sys
+
+        monkeypatch.setattr(S, "_default_output_dir", tmp_path)
+        monkeypatch.setattr(S, "_start_command",
+                            [sys.executable, "-c", "import sys; print('GPU busy'); sys.exit(3)"])
+        out = _out(await _call("generate_image", {"prompt": "x"}))
+        assert "cannot reach sd-server" in out["error"] and "GPU busy" in out["error"]

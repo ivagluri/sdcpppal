@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import time
 import tomllib
 from pathlib import Path
@@ -41,6 +42,9 @@ logger = logging.getLogger("sdcpppal")
 DEFAULT_SDCPP_HOST = "http://localhost:1234"
 DEFAULT_POLL_INTERVAL = 0.5  # seconds
 DEFAULT_POLL_TIMEOUT = 600.0  # 10 minutes
+# Read-only tools normally answer instantly, but may wait for an on-demand
+# sd-server start (start_command), so their MCP timeout covers that.
+READONLY_TOOL_TIMEOUT = 200.0
 
 MAX_INPUT_IMAGE_SIZE = 20 * 1024 * 1024  # 20 MB per input image
 
@@ -713,18 +717,85 @@ def _error_code(response: httpx.Response) -> str | None:
     return data.get("code") if isinstance(data, dict) else None
 
 
-async def _get_json(path: str) -> dict[str, Any]:
+# ── Optional on-demand start ─────────────────────────────────────────────────
+# With `start_command` configured (e.g. ["ssh", "linuxbox", "~/llm/sdcpp.sh start"]),
+# a request that can't even connect to sd-server runs the command once, waits
+# until sd-server answers, and retries. Exit status 3 from the command means
+# "can't start right now" (e.g. the GPU is busy) and is reported as such.
+
+_start_command: list[str] | None = None
+_start_timeout: float = 150.0
+_start_lock = asyncio.Lock()
+
+_CONNECT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
+
+
+async def _answers() -> bool:
     client = await get_client()
-    r = await client.get(path)
+    try:
+        r = await client.get("/sdcpp/v1/capabilities", timeout=3.0)
+        return r.status_code == 200
+    except httpx.RequestError:
+        return False
+
+
+async def _ensure_started(cause: Exception) -> None:
+    """Start sd-server with the configured command; raise ConnectError if that fails."""
+    if not _start_command:
+        raise cause
+    async with _start_lock:
+        if await _answers():  # a concurrent call already started it
+            return
+        logger.info("sd-server not reachable; running start command: %s", _start_command)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *_start_command,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except OSError as e:
+            raise httpx.ConnectError(f"sd-server is not running and the start command could not run: {e}")
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=_start_timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            raise httpx.ConnectError(
+                f"sd-server is not running and the start command did not finish within {_start_timeout:.0f}s"
+            )
+        msg = out.decode(errors="replace").strip()[-400:]
+        if proc.returncode == 3:
+            raise httpx.ConnectError(f"sd-server is not running and can't be started right now: {msg}")
+        if proc.returncode != 0:
+            raise httpx.ConnectError(
+                f"sd-server is not running and the start command failed (exit {proc.returncode}): {msg}"
+            )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if await _answers():
+                logger.info("sd-server started")
+                return
+            await asyncio.sleep(1.0)
+        raise httpx.ConnectError("the start command succeeded but sd-server is still not answering")
+
+
+async def _request(method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+    client = await get_client()
+    try:
+        r = await client.request(method, path, **kwargs)
+    except _CONNECT_ERRORS as e:
+        await _ensure_started(e)
+        r = await client.request(method, path, **kwargs)
     r.raise_for_status()
     return r.json()
+
+
+async def _get_json(path: str) -> dict[str, Any]:
+    return await _request("GET", path)
 
 
 async def _post_json(path: str, body: dict[str, Any]) -> dict[str, Any]:
-    client = await get_client()
-    r = await client.post(path, json=body)
-    r.raise_for_status()
-    return r.json()
+    return await _request("POST", path, json=body)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -810,7 +881,7 @@ OUTPUT_DIR_RULE = (
 mcp = FastMCP("sdcpppal", instructions=DISPLAY_RULE + "\n\n" + OUTPUT_DIR_RULE)
 
 
-@mcp.tool(timeout=DEFAULT_POLL_TIMEOUT + 30.0)
+@mcp.tool(timeout=DEFAULT_POLL_TIMEOUT + READONLY_TOOL_TIMEOUT)
 async def generate_image(
     prompt: str,
     negative_prompt: str = "",
@@ -1079,7 +1150,7 @@ async def generate_image(
     return ToolResult(content=content, structured_content=meta)
 
 
-@mcp.tool(annotations=READONLY, timeout=15.0)
+@mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def get_capabilities() -> dict[str, Any]:
     """Return the server's /sdcpp/v1/capabilities — model, defaults, samplers, schedulers, loras, limits, features."""
     try:
@@ -1090,7 +1161,7 @@ async def get_capabilities() -> dict[str, Any]:
         return {"error": f"HTTP {e.response.status_code}: {e.response.text[:200]}"}
 
 
-@mcp.tool(annotations=READONLY, timeout=15.0)
+@mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def get_current_model() -> dict[str, Any]:
     """Return the model currently loaded in sd-server (and its name for generate_image's model=)."""
     caps = await get_capabilities()
@@ -1106,7 +1177,7 @@ async def get_current_model() -> dict[str, Any]:
     return {**info, "loaded": True, "preset": name}
 
 
-@mcp.tool(annotations=READONLY, timeout=15.0)
+@mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def list_models() -> dict[str, Any]:
     """List image models you can generate with, by name.
 
@@ -1137,7 +1208,7 @@ async def list_models() -> dict[str, Any]:
     return out
 
 
-@mcp.tool(annotations=READONLY, timeout=15.0)
+@mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def list_loras() -> dict[str, Any]:
     """List LoRAs available to the current model (names and paths)."""
     caps = await get_capabilities()
@@ -1147,7 +1218,7 @@ async def list_loras() -> dict[str, Any]:
     return {"count": len(loras), "loras": loras}
 
 
-@mcp.tool(annotations=READONLY, timeout=15.0)
+@mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def list_samplers() -> dict[str, Any]:
     """List sampler names supported by the current model."""
     caps = await get_capabilities()
@@ -1157,7 +1228,7 @@ async def list_samplers() -> dict[str, Any]:
     return {"count": len(s), "samplers": s}
 
 
-@mcp.tool(annotations=READONLY, timeout=15.0)
+@mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def list_schedulers() -> dict[str, Any]:
     """List scheduler names supported by the current model."""
     caps = await get_capabilities()
@@ -1215,6 +1286,7 @@ def _load_config() -> dict:
 def main() -> None:
     global _project_root, _sdcpp_host, _default_output_dir
     global _inline_default, _inline_max_side, _default_model, _config_models
+    global _start_command, _start_timeout
 
     logging.basicConfig(
         level=logging.INFO,
@@ -1271,6 +1343,12 @@ def main() -> None:
         _inline_default = False
     elif "inline_images" in config:
         _inline_default = bool(config["inline_images"])
+    if config.get("start_command"):
+        sc = config["start_command"]
+        _start_command = shlex.split(sc) if isinstance(sc, str) else [str(x) for x in sc]
+    if config.get("start_timeout"):
+        _start_timeout = float(config["start_timeout"])
+
     if config.get("default_model"):
         _default_model = str(config["default_model"])
     for name, p in (config.get("models") or {}).items():
@@ -1291,6 +1369,8 @@ def main() -> None:
     logger.info("sd-server host: %s", _sdcpp_host)
     logger.info("default output dir: %s", _default_output_dir)
     logger.info("project root (sandbox): %s", _project_root)
+    if _start_command:
+        logger.info("on-demand start command: %s", _start_command)
 
     mcp.run()
 
