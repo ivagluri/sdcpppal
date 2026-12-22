@@ -482,6 +482,10 @@ _FAMILY_RULES: list[dict[str, Any]] = [
     {"recipe": "flux3-klein-base", "main": (_DM, r"flux[-_.]?3.*klein.*base"),
      "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?4b"),
                "vae": ("vae", r"flux[-_.]?2")}},
+    # Bundled checkpoint (no separate encoder/VAE). U1.6 has U1.5's exact
+    # architecture and runs under the same recipe.
+    {"recipe": "sensenova-u15", "main": ("checkpoints", r"sensenova[-_.]?u1[-_.]?[56]"),
+     "main_slot": "model", "slots": {}},
     {"recipe": "sd1-checkpoint", "main": ("checkpoints", r"v1[-_.]?[45]|sd[-_]?1[-_.]?[45]?|sd15"),
      "main_slot": "model", "slots": {}},
 ]
@@ -602,6 +606,11 @@ async def _model_catalog() -> dict[str, Any]:
         models = p.get("models") or {}
         if not recipe or not models or not all(v in have for v in models.values()):
             continue
+        if own := p.get("defaults"):
+            base = dict(recipe.get("defaults") or {})
+            if "steps" in own:
+                base.pop("custom_sigmas", None)  # a schedule for another step count
+            recipe = {**recipe, "defaults": {**base, **own}, "stock_defaults": recipe.get("defaults")}
         presets[name] = {"recipe": p["recipe"], "models": dict(models), "recipe_info": recipe}
     return {"current": current, "current_models": current_models, "presets": presets}
 
@@ -676,6 +685,8 @@ def _describe_preset(name: str, p: dict[str, Any], current: str | None) -> dict[
         out["default_size"] = f"{d['width']}x{d['height']}"
     if d.get("steps"):
         out["default_steps"] = d["steps"]
+    if own := (_config_models.get(name) or {}).get("lora"):
+        out["default_lora"] = [e["path"] for e in own]
     if name == _default_model:
         out["default"] = True
     return out
@@ -710,6 +721,47 @@ def _apply_recipe_defaults(body: dict[str, Any], defaults: dict[str, Any]) -> No
         sp.pop("guidance")
     if not sp:
         body.pop("sample_params")
+
+
+async def _apply_preset_loras(body: dict[str, Any], loras: list[dict[str, Any]]) -> None:
+    """Attach a preset's own LoRAs (used when the caller didn't pass `lora`).
+
+    Presets name LoRAs by file name; sd-server wants the path id it lists in
+    /capabilities. Raises ValueError when the server doesn't have the file.
+    """
+    listed = (await _get_json("/sdcpp/v1/capabilities")).get("loras") or []
+    mine = []
+    for entry in loras:
+        want = entry["path"]
+        path = next(
+            (x["path"] for x in listed
+             if x.get("path") and want in (x["path"], x.get("display_path"), x.get("name"))),
+            None,
+        )
+        if path is None:
+            raise ValueError(f"sd-server doesn't have LoRA '{want}', which this model's preset needs")
+        mine.append({**entry, "path": path})
+    body["lora"] = mine
+
+
+async def _apply_loaded_preset(body: dict[str, Any], lora: list[dict[str, Any]] | None) -> None:
+    """Apply a config preset's defaults and LoRAs when its model is already loaded.
+
+    sd-server keeps the weights between requests but not these, so they go
+    with every request, including ones that don't name a model. A `lora` from
+    the caller replaces the preset's; an empty list means none, and then the
+    preset's defaults (tuned for its LoRA) don't apply either.
+    """
+    if lora == [] or not any(p.get("lora") or p.get("defaults") for p in _config_models.values()):
+        return
+    status = await _get_json("/sdcpp/v1/models/status")
+    name = _learn_from_status(status)
+    preset = _config_models.get(name) if name else None
+    if not preset or preset["models"] != status.get("models"):
+        return
+    _apply_recipe_defaults(body, preset.get("defaults") or {})
+    if preset.get("lora") and lora is None:
+        await _apply_preset_loras(body, preset["lora"])
 
 
 def _model_names_hint(catalog: dict[str, Any]) -> str:
@@ -1004,7 +1056,11 @@ async def generate_image(
         lora: List of {path, multiplier, is_high_noise} dicts. Paths are
             forwarded to sd-server verbatim (not sandboxed to CWD like
             image inputs) — sd-server's own filesystem access governs
-            what's loadable.
+            what's loadable. Use the `path` from list_loras(). Omit to use
+            the model's `default_lora` (see list_models()), if it has one.
+            Passing a list REPLACES that default: include it yourself to
+            combine it with another LoRA, and set `steps` to suit (e.g. 4
+            for a "4step" LoRA). Pass [] for no LoRA at all.
         output_dir: Where to write images. Use an ABSOLUTE path inside the
                     user's workspace when they should keep or open the file.
                     If None → server default (~/.local/share/sdcpppal/outputs).
@@ -1087,8 +1143,18 @@ async def generate_image(
         preset = catalog["presets"][name]
         if not _is_loaded(name, catalog):
             body["model"] = {"recipe": preset["recipe"], "models": preset["models"]}
-            _apply_recipe_defaults(body, preset["recipe_info"].get("defaults") or {})
+            info = preset["recipe_info"]
+            stock = info.get("stock_defaults") if lora == [] else None
+            _apply_recipe_defaults(body, stock or info.get("defaults") or {})
             switched_to = name
+        own = _config_models.get(name) or {}
+        if lora != []:
+            _apply_recipe_defaults(body, own.get("defaults") or {})
+        if own.get("lora") and lora is None:
+            try:
+                await _apply_preset_loras(body, own["lora"])
+            except (httpx.HTTPError, ValueError) as e:
+                return f"cannot use model '{name}': {e}"
         return None
 
     if model:
@@ -1098,6 +1164,13 @@ async def generate_image(
             return {"error": f"cannot read sd-server model catalog: {e}"}
         if err := await _select(model, catalog):
             return {"error": err}
+    else:
+        try:
+            await _apply_loaded_preset(body, lora)
+        except httpx.HTTPError as e:
+            return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
+        except ValueError as e:
+            return {"error": str(e)}
 
     # Submit (once more with the configured default model if none is loaded)
     submit: dict[str, Any] | None = None
@@ -1118,7 +1191,8 @@ async def generate_image(
                             await ctx.info(f"no model loaded; loading default model {_default_model}")
                         except Exception:
                             pass
-                    await _select(_default_model, catalog)
+                    if err := await _select(_default_model, catalog):
+                        return {"error": err}
                     continue
                 return {
                     "error": (
@@ -1332,6 +1406,22 @@ def server_info() -> dict[str, Any]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def _parse_config_preset(p: Any) -> dict[str, Any] | None:
+    """A [models.NAME] table as a preset, or None when it's unusable."""
+    if not (isinstance(p, dict) and p.get("recipe") and isinstance(p.get("models"), dict)):
+        return None
+    preset: dict[str, Any] = {
+        "recipe": str(p["recipe"]),
+        "models": {str(k): str(v) for k, v in p["models"].items()},
+    }
+    if isinstance(p.get("defaults"), dict):
+        preset["defaults"] = dict(p["defaults"])
+    loras = [{"path": x} if isinstance(x, str) else dict(x) for x in p.get("lora") or []]
+    if loras:
+        preset["lora"] = [{"multiplier": 1.0, **x} for x in loras if x.get("path")]
+    return preset
+
+
 def _load_config() -> dict:
     config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     config_path = Path(config_home) / "sdcpppal" / "config.toml"
@@ -1420,11 +1510,8 @@ def main() -> None:
     if config.get("default_model"):
         _default_model = str(config["default_model"])
     for name, p in (config.get("models") or {}).items():
-        if isinstance(p, dict) and p.get("recipe") and isinstance(p.get("models"), dict):
-            _config_models[str(name)] = {
-                "recipe": str(p["recipe"]),
-                "models": {str(k): str(v) for k, v in p["models"].items()},
-            }
+        if preset := _parse_config_preset(p):
+            _config_models[str(name)] = preset
         else:
             logger.warning("ignoring [models.%s]: needs recipe and a models table", name)
 

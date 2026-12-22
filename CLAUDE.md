@@ -74,6 +74,10 @@ Recipes and slots are too much for an LLM, so sdcpppal exposes plain **preset na
 2. `_FAMILY_RULES`: per-family regexes for the diffusion model, text encoder, VAE and tokenizer, taken from sd.cpp's `docs/models/*.md`. A family is offered only when every required file is in `/sdcpp/v1/model-files` and the recipe is in `/sdcpp/v1/recipes`. Add a rule when adding support for a new family.
 3. `config.toml` `[models.NAME]` tables (explicit user choice).
 
+A `[models.NAME]` table may also carry `lora` (file names as listed by `list_loras`) and `defaults` (same keys as a recipe's `defaults`), for models that need a few-step LoRA. sd-server keeps weights between requests but not these, so `generate_image` sends them on every request while that model is loaded, even when `model` is omitted (`_apply_loaded_preset`). Name the table after the main file's stem so it replaces the auto-detected preset. These are only defaults: a `lora` list from the caller replaces the preset's, and `lora=[]` means the plain model with the recipe's stock settings. `list_models` shows the preset's LoRA as `default_lora`.
+
+SenseNova U1.6 runs under sd.cpp's `sensenova-u15` recipe (identical architecture). sd-server's `img_gen` rejects its LoRAs ("no diffusion or text-encoder targets") because the check wants a `model.diffusion_model.` prefix that SenseNova names don't have. Workaround: a copy of the official Python-format LoRA with an extra all-zero 1x1 `conv_in.lora_down.weight`/`conv_in.lora_up.weight` pair, which passes the check and is otherwise ignored.
+
 Each listed model carries `edits: true/false` (`_can_edit`, matched on the recipe id per sd.cpp's docs: Flux.2/3, Qwen Image 2.x, `*-edit`, Kontext) so the LLM knows where `ref_images` instruction edits work; `get_current_model` carries the same flag for the loaded model. Models tend to treat "edit this photo" as img2img, so the `generate_image` description has an EDITING rule up top (ref_images, not init_image; leave strength/size unset). Plain Krea 2 presets are `false`: Krea edits need the separate `krea2-*-edit` recipe.
 
 A preset counts as loaded only when the server's files match it exactly (`_is_loaded`), so naming a model that's loaded with different files switches it to the preset's files.
@@ -199,6 +203,12 @@ input_dirs = ["~/Pictures", "~/Documents/vault"]   # extra folders input images 
 [models.my-anima]        # optional: pin a preset by hand
 recipe = "anima"
 models = { diffusion_model = "diffusion_models/Anthroblend-anima.safetensors", llm = "text_encoders/qwen3-0.6b-q8.gguf", vae = "vae/qwen_image_vae.safetensors" }
+
+[models."SenseNova-U1.6-8B-MoT-Q4_0"]   # a preset with its own LoRA and defaults
+recipe = "sensenova-u15"
+models = { model = "checkpoints/SenseNova-U1.6-8B-MoT-Q4_0.gguf" }
+lora = ["SenseNova-U1.6-8step-sdcpp.safetensors"]
+defaults = { steps = 8, cfg_scale = 1, width = 2048, height = 2048 }
 ```
 
 CLI flags override config file values:

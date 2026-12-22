@@ -841,6 +841,11 @@ class TestFamilyDetection:
         assert got["krea2_turbo_int8_convrot"]["recipe"] == "krea2-turbo"
         assert got["krea2_turbo_int8_convrot"]["models"]["vae"] == "vae/wan_2.1_vae.safetensors"
 
+    def test_sensenova_u16_uses_u15_recipe(self):
+        f = "checkpoints/SenseNova-U1.6-8B-MoT-Q4_0.gguf"
+        got = self._detect(REAL_FILES + [("checkpoints", f)])
+        assert got["SenseNova-U1.6-8B-MoT-Q4_0"] == {"recipe": "sensenova-u15", "models": {"model": f}}
+
     def test_missing_encoder_hides_family(self):
         files = [f for f in REAL_FILES if "qwen3-0.6b" not in f[1]]
         assert "Anthroblend-anima" not in self._detect(files)
@@ -892,6 +897,89 @@ class TestResolveModelName:
         cat = _catalog(a=("z-image", "Z-Image"), b=("z-image-turbo", "Z-Image Turbo"))
         assert S._resolve_model_name("z-image", cat) == ("a", None)
         assert S._resolve_model_name("z image turbo", cat) == ("b", None)
+
+
+SPEED = "ZIT-8step.safetensors"
+
+
+@pytest.mark.asyncio
+class TestPresetLoras:
+    """Config presets carrying a LoRA and defaults (e.g. a few-step distillation)."""
+
+    @pytest.fixture
+    def speedy(self, fake_sd, monkeypatch):
+        def install(loaded, lora=SPEED, listed=SPEED):
+            sd = fake_sd(loaded=loaded)
+
+            async def get(path):
+                if path == "/sdcpp/v1/capabilities":
+                    return {"loras": [{"name": listed[:-12], "display_path": listed, "path": f"@ab/{listed}"},
+                                      {"name": "style", "display_path": "style.safetensors", "path": "@ab/style.safetensors"}]}
+                return await sd.get(path)
+
+            monkeypatch.setattr(S, "_get_json", get)
+            monkeypatch.setattr(S, "_config_models", {"z_image_turbo": S._parse_config_preset({
+                "recipe": "z-image-turbo", "models": ZIT, "lora": [lora],
+                "defaults": {"steps": 8, "cfg_scale": 1, "width": 2048, "height": 2048}})})
+            return sd
+
+        return install
+
+    @pytest.mark.parametrize("args", [{}, {"model": "z image"}])
+    async def test_applied_when_already_loaded(self, speedy, tmp_path, args):
+        sd = speedy(("z-image-turbo", ZIT))
+        await _call("generate_image", {"prompt": "x", "output_dir": str(tmp_path), "inline": False, **args})
+        body = sd.bodies[-1]
+        assert "model" not in body
+        assert body["lora"] == [{"multiplier": 1.0, "path": f"@ab/{SPEED}"}]
+        assert body["sample_params"] == {"guidance": {"txt_cfg": 1}, "sample_steps": 8}
+        assert (body["width"], body["height"]) == (2048, 2048)
+
+    async def test_callers_lora_replaces_default_on_switch(self, speedy, tmp_path):
+        sd = speedy(("anima", ANIMA))
+        style = {"path": "@ab/style.safetensors", "multiplier": 0.6}
+        await _call("generate_image", {"prompt": "x", "model": "z image", "steps": 12, "lora": [style],
+                                       "output_dir": str(tmp_path), "inline": False})
+        body = sd.bodies[-1]
+        assert body["model"]["recipe"] == "z-image-turbo"
+        assert body["lora"] == [style]
+        assert body["sample_params"]["sample_steps"] == 12
+        assert body["sample_params"]["sample_method"] == "euler"  # still from the recipe
+
+    async def test_callers_lora_replaces_default_when_loaded(self, speedy, tmp_path):
+        sd = speedy(("z-image-turbo", ZIT))
+        style = {"path": "@ab/style.safetensors", "multiplier": 1.0}
+        await _call("generate_image", {"prompt": "x", "lora": [style], "steps": 4,
+                                       "output_dir": str(tmp_path), "inline": False})
+        body = sd.bodies[-1]
+        assert body["lora"] == [style]
+        assert body["sample_params"] == {"guidance": {"txt_cfg": 1}, "sample_steps": 4}
+
+    @pytest.mark.parametrize("loaded,steps", [(("z-image-turbo", ZIT), None), (("anima", ANIMA), 9)])
+    async def test_empty_lora_means_plain_model(self, speedy, tmp_path, loaded, steps):
+        sd = speedy(loaded)
+        await _call("generate_image", {"prompt": "x", "model": "z image", "lora": [],
+                                       "output_dir": str(tmp_path), "inline": False})
+        body = sd.bodies[-1]
+        assert "lora" not in body
+        assert body.get("sample_params", {}).get("sample_steps") == steps  # the recipe's own, not 8
+
+    async def test_other_loaded_model_untouched(self, speedy, tmp_path):
+        sd = speedy(("anima", ANIMA))
+        await _call("generate_image", {"prompt": "x", "output_dir": str(tmp_path), "inline": False})
+        assert "lora" not in sd.bodies[-1] and "sample_params" not in sd.bodies[-1]
+
+    @pytest.mark.parametrize("args", [{}, {"model": "z image"}])
+    async def test_missing_lora_is_an_error(self, speedy, args):
+        sd = speedy(("z-image-turbo", ZIT), listed="other.safetensors")
+        out = _out(await _call("generate_image", {"prompt": "x", **args}))
+        assert SPEED in out["error"] and not sd.bodies
+
+    async def test_listed_with_preset_defaults(self, speedy):
+        speedy(("z-image-turbo", ZIT))
+        (m,) = [m for m in (await _call("list_models", {})).structuredContent["models"] if m["loaded"]]
+        assert m["default_steps"] == 8 and m["default_size"] == "2048x2048"
+        assert m["default_lora"] == [SPEED]
 
 
 KREA_LEARNED = {
