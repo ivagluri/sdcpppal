@@ -351,13 +351,16 @@ def _markdown_alt(text: str, max_len: int = 80) -> str:
     return (alt[: max_len - 1] + "…") if len(alt) > max_len else (alt or "generated image")
 
 
-def _display_reminder(lines: list[str]) -> str:
-    return (
+def _display_reminder(lines: list[str], status_line: str = "") -> str:
+    text = (
         "IMPORTANT: the user has NOT seen these images. The image content in "
         "this result is visible only to you. In your reply, show each image "
         "you are presenting by including its markdown line exactly as given "
         "(keep the angle brackets around the path):\n" + "\n".join(lines)
     )
+    if status_line:
+        text += f"\nBelow the image(s), add this status line exactly as given:\n{status_line}"
+    return text
 
 
 def _job_duration_seconds(job: dict[str, Any]) -> float | None:
@@ -892,11 +895,104 @@ async def _post_json(path: str, body: dict[str, Any]) -> dict[str, Any]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class _RunStats:
+    """Timings gathered from the `progress` object while a job is polled.
+
+    sd-server only reports the current stage, so per-stage times have to be
+    collected along the way. They're approximate: each can be short by up to
+    one poll interval, and stages shorter than that can be missed.
+    """
+
+    def __init__(self) -> None:
+        self._stages: dict[tuple[str, str, int], int] = {}
+        # sampling pass -> [(completed steps, stage_elapsed_ms), ...]
+        self._steps: dict[tuple[str, int], list[tuple[int, int]]] = {}
+
+    def observe(self, job: dict[str, Any]) -> None:
+        p = job.get("progress") or {}
+        stage, elapsed = p.get("stage"), p.get("stage_elapsed_ms")
+        if not stage or stage in ("queued", "waiting") or not isinstance(elapsed, (int, float)):
+            return
+        detail, npass = p.get("detail") or "", p.get("pass") or 0
+        key = (stage, detail, npass)
+        self._stages[key] = max(self._stages.get(key, 0), elapsed)
+        done = p.get("completed")
+        if stage == "sampling" and isinstance(done, int) and done >= 1:
+            seen = self._steps.setdefault((detail, npass), [])
+            if not seen or done > seen[-1][0]:
+                seen.append((done, elapsed))
+
+    def stage_seconds(self) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for (stage, _, _), ms in self._stages.items():
+            out[stage] = out.get(stage, 0.0) + ms / 1000.0
+        return {k: round(v, 2) for k, v in out.items()}
+
+    def seconds_per_step(self) -> float | None:
+        """Mean step time, leaving out the first step (weight loading, warmup).
+
+        None when fewer than two steps were timed, e.g. on very short runs.
+        """
+        steps = sum(seen[-1][0] - seen[0][0] for seen in self._steps.values())
+        ms = sum(seen[-1][1] - seen[0][1] for seen in self._steps.values())
+        return round(ms / 1000.0 / steps, 3) if steps >= 2 and ms > 0 else None
+
+
+def _used_settings(generation_info: Any) -> dict[str, Any]:
+    """Settings sd-server actually ran, from an image's `generation_info`.
+
+    That's the executed DGL program, whose leading `var { ... }` block holds
+    one resolved `name = literal` per line. Returns {} for older servers or
+    any other shape.
+    """
+    if not isinstance(generation_info, str):
+        return {}
+    block = re.search(r"^var \{\n(.*?)^\}", generation_info, re.MULTILINE | re.DOTALL)
+    if not block:
+        return {}
+    wanted = {"cfg_scale": "cfg", "steps": "steps", "width": "width", "height": "height",
+              "method": "sampler", "scheduler": "scheduler", "seed": "seed", "model_path": "model_path"}
+    out: dict[str, Any] = {}
+    for name, value in re.findall(r"^    (\w+) = (.+)$", block.group(1), re.MULTILINE):
+        if name in wanted:
+            try:
+                out[wanted[name]] = json.loads(value)
+            except ValueError:
+                continue
+    return out
+
+
+def _status_line(model: str | None, used: dict[str, Any], stats: dict[str, Any],
+                 total: float | None, switched: bool) -> str:
+    """One-line summary of a run. Leaves out whatever the server didn't report."""
+    parts: list[str] = []
+    if used.get("model_path"):
+        model = Path(str(used["model_path"]).replace("\\", "/")).stem
+    if model:
+        parts.append(model + (" (just loaded)" if switched else ""))
+    if used.get("width") and used.get("height"):
+        parts.append(f"{used['width']}x{used['height']}")
+    if used.get("steps") is not None:
+        parts.append(f"{used['steps']} steps")
+    cfg = used.get("cfg")
+    if isinstance(cfg, (int, float)):
+        # Anything but 1 also evaluates the negative prompt on every step.
+        parts.append(f"CFG {cfg:g}" + ("" if cfg == 1 else " (2 passes per step)"))
+    if stats.get("seconds_per_step") is not None:
+        parts.append(f"~{stats['seconds_per_step']:.2f} s/step")
+    if (sampling := stats["stage_seconds"].get("sampling")) is not None:
+        parts.append(f"sampling ~{sampling:.1f}s")
+    if total is not None:
+        parts.append(f"total {total:.1f}s")
+    return " · ".join(parts)
+
+
 async def _poll_job(
     job_id: str,
     timeout: float,
     ctx: Context | None,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
+    stats: _RunStats | None = None,
 ) -> dict[str, Any]:
     """Poll /sdcpp/v1/jobs/{id} until terminal state or timeout.
 
@@ -913,6 +1009,9 @@ async def _poll_job(
             if e.response.status_code in (404, 410):
                 raise RuntimeError(f"Job {job_id} no longer available: HTTP {e.response.status_code}")
             raise
+
+        if stats is not None:
+            stats.observe(job)
 
         status = job.get("status")
         if status != last_status and ctx is not None:
@@ -1220,7 +1319,8 @@ async def generate_image(
 
     # Poll
     try:
-        job = await _poll_job(job_id, timeout=timeout, ctx=ctx)
+        run_stats = _RunStats()
+        job = await _poll_job(job_id, timeout=timeout, ctx=ctx, stats=run_stats)
     except TimeoutError as e:
         return {"error": str(e), "job_id": job_id}
     except httpx.RequestError as e:
@@ -1246,6 +1346,11 @@ async def generate_image(
     paths = _write_images(images, out_dir, actual_format, prefix)
 
     duration = _job_duration_seconds(job)
+    used = _used_settings(images[0].get("generation_info"))
+    timing = {
+        "seconds_per_step": run_stats.seconds_per_step(),
+        "stage_seconds": run_stats.stage_seconds(),
+    }
 
     meta = {
         "model": switched_to or resolved_model or model,
@@ -1261,6 +1366,11 @@ async def generate_image(
             {"width": width, "height": height} if (width or height) else None
         ),
         "duration_seconds": duration,
+        "used": used,
+        "timing": timing,
+        "status_line": _status_line(
+            switched_to or resolved_model or model, used, timing, duration, bool(switched_to)
+        ),
     }
 
     if inline is None:
@@ -1269,7 +1379,7 @@ async def generate_image(
     meta["display_markdown"] = [f"![{alt}](<{p}>)" for p in paths]
     content: list[TextContent | ImageContent] = [
         TextContent(type="text", text=json.dumps(meta)),
-        TextContent(type="text", text=_display_reminder(meta["display_markdown"])),
+        TextContent(type="text", text=_display_reminder(meta["display_markdown"], meta["status_line"])),
     ]
     if inline:
         for p in paths:

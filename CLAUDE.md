@@ -133,6 +133,15 @@ Optional and off by default. When a request can't even *connect* to sd-server (`
 
 `_poll_job` pulls `/sdcpp/v1/jobs/{id}` every 500ms (default). Terminal states: `completed | failed | cancelled`. It reports status transitions via `ctx.info` and elapsed-vs-timeout via `ctx.report_progress`. Newer sd-server builds expose a `progress` object (`completed`/`total`/`stage`/`elapsed_ms`) and epoch-**ms** `started`/`completed` timestamps; `_job_duration_seconds` handles both old and new.
 
+### Status line: what actually ran, and how fast
+
+Each `generate_image` result has a `status_line` (also in the display reminder, so the model shows it), backed by two fields:
+
+- `used`: CFG, steps, size, sampler etc. parsed by `_used_settings` from the first image's `generation_info` (the executed DGL program's `var { ... }` block). These are the resolved values, so a server default such as CFG 7.0 shows up even when the request left it out.
+- `timing`: collected by `_RunStats` from `progress` on each poll, because the server only reports the current stage. `seconds_per_step` leaves out the first step (loading/warmup); it's approximate, and `null` when a run is too short to time.
+
+Older servers lack these fields; the status line then just gets shorter.
+
 ### No cancel tool in v0.1
 
 The `cancel_generating` feature flag is typically `false` on sd-server — cancellation only works while a job is still queued. Since `generate_image` is a blocking MCP call, there's no separate client to issue a cancel from, so we skip the tool entirely in v0.1. Add an async-trio (`submit_image_job` / `get_job` / `cancel_job`) later if needed.

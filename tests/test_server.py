@@ -1131,3 +1131,105 @@ def test_can_edit_flags_by_recipe():
     for r in ("z-image-turbo", "anima", "krea2-turbo", "krea2-raw", "qwen-image",
               "moss-image-base", "sd1-checkpoint", ""):
         assert not S._can_edit(r), r
+
+
+# ── status line ──────────────────────────────────────────────────────────────
+
+DGL = """# version: 0.0.0
+
+var {
+    cfg_scale = 7.0
+    height = 1024
+    method = "euler"
+    model_path = "/models/diffusion_models/z_image_turbo.safetensors"
+    prompt = "a sign saying\\n    cfg_scale = 99\\n}"
+    scheduler = "discrete"
+    seed = 42
+    steps = 9
+    width = 1024
+}
+
+fn main() {
+    steps = 3
+}
+"""
+
+
+def _prog(stage, elapsed, done=None, npass=0, detail=""):
+    return {"status": "generating", "progress": {
+        "stage": stage, "detail": detail, "pass": npass, "completed": done, "stage_elapsed_ms": elapsed}}
+
+
+class TestUsedSettings:
+    def test_reads_resolved_values_not_prompt_or_body(self):
+        assert S._used_settings(DGL) == {
+            "cfg": 7.0, "height": 1024, "sampler": "euler", "scheduler": "discrete", "seed": 42,
+            "steps": 9, "width": 1024, "model_path": "/models/diffusion_models/z_image_turbo.safetensors"}
+
+    @pytest.mark.parametrize("info", [None, "", "not dgl", {"steps": 4}])
+    def test_unknown_shapes(self, info):
+        assert S._used_settings(info) == {}
+
+
+class TestRunStats:
+    def test_step_time_excludes_first_step(self):
+        st = S._RunStats()
+        for job in (_prog("queued", 900), _prog("conditioning", 1500), _prog("sampling", 4000, 0, 1),
+                    _prog("sampling", 5000, 1, 1), _prog("sampling", 5400, 1, 1),
+                    _prog("sampling", 7000, 3, 1), _prog("vae_decode", 300)):
+            st.observe(job)
+        assert st.seconds_per_step() == 1.0
+        assert st.stage_seconds() == {"conditioning": 1.5, "sampling": 7.0, "vae_decode": 0.3}
+
+    def test_batch_passes_are_combined(self):
+        st = S._RunStats()
+        for n in (1, 2):
+            st.observe(_prog("sampling", 1000, 1, n))
+            st.observe(_prog("sampling", 3000, 5, n))
+        assert st.seconds_per_step() == 0.5
+        assert st.stage_seconds() == {"sampling": 6.0}
+
+    def test_too_short_or_old_server(self):
+        st = S._RunStats()
+        st.observe({"status": "generating"})
+        st.observe(_prog("sampling", 200, 1, 1))
+        assert st.seconds_per_step() is None
+
+
+@pytest.mark.asyncio
+class TestStatusLine:
+    async def _run(self, monkeypatch, tmp_path, polls, image):
+        jobs = iter(polls + [{"status": "completed", "progress": {"elapsed_ms": 12000},
+                              "result": {"output_format": "png", "images": [image]}}])
+
+        async def post(path, body):
+            return {"id": "j1"}
+
+        async def get(path):
+            return next(jobs)
+
+        async def nap(_):
+            pass
+
+        monkeypatch.setattr(S, "_post_json", post)
+        monkeypatch.setattr(S, "_get_json", get)
+        monkeypatch.setattr(S.asyncio, "sleep", nap)
+        # Called directly: patching asyncio.sleep would also affect an MCP client.
+        r = await S.generate_image(prompt="a cat", output_dir=str(tmp_path), inline=False)
+        return r.structured_content, r.content[1].text
+
+    async def test_end_to_end(self, monkeypatch, tmp_path):
+        png = base64.standard_b64encode(_png_bytes(8, 8)).decode()
+        meta, reminder = await self._run(
+            monkeypatch, tmp_path, [_prog("sampling", 2000, 1, 1), _prog("sampling", 10000, 9, 1)],
+            {"b64_json": png, "generation_info": DGL})
+        assert meta["status_line"] == (
+            "z_image_turbo · 1024x1024 · 9 steps · CFG 7 (2 passes per step) · "
+            "~1.00 s/step · sampling ~10.0s · total 12.0s")
+        assert meta["status_line"] in reminder
+
+    async def test_old_server_degrades(self, monkeypatch, tmp_path):
+        png = base64.standard_b64encode(_png_bytes(8, 8)).decode()
+        meta, _ = await self._run(monkeypatch, tmp_path, [], {"b64_json": png})
+        assert meta["status_line"] == "total 12.0s"
+        assert meta["used"] == {}

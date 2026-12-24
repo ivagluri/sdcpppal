@@ -148,6 +148,14 @@ Model choice is by name: `list_models()` shows the models your sd-server can act
 
 By default `generate_image` saves the full-resolution file *and* returns a JPEG preview as MCP image content, so chat clients that render tool images show it inline and vision models can look at the result. Pass `inline=false` (or set `inline_images = false` / `--no-inline`) for paths only.
 
+Every result also carries a one-line summary of the settings sd-server really used and how fast it ran, for example:
+
+```
+z_image_turbo_int8_convrot · 1024x1024 · 9 steps · CFG 1 · ~0.80 s/step · sampling ~7.1s · total 9.4s
+```
+
+Timings come from polling, so per-step and sampling times are approximate. "(just loaded)" marks runs that switched models; leave those out when comparing speed.
+
 ## License
 
 MIT

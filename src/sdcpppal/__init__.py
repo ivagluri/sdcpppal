@@ -1,3 +1,3 @@
 """sdcpppal - your pal stable-diffusion.cpp."""
 
-__version__ = "0.3.7"
+__version__ = "0.3.9"
