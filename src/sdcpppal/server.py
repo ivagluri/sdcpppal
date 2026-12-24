@@ -851,7 +851,7 @@ def _error_code(response: httpx.Response) -> str | None:
 
 
 # ── Optional on-demand start ─────────────────────────────────────────────────
-# With `start_command` configured (e.g. ["ssh", "linuxbox", "~/llm/sdcpp.sh start"]),
+# With `start_command` configured (e.g. ["ssh", "gpu-host", "~/start-sd-server.sh"]),
 # a request that can't even connect to sd-server runs the command once, waits
 # until sd-server answers, and retries. Exit status 3 from the command means
 # "can't start right now" (e.g. the GPU is busy) and is reported as such.

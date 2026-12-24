@@ -207,7 +207,7 @@ output_dir = "~/Pictures/sdcpppal"
 inline_images = true     # return previews as MCP image content
 inline_max_side = 1024   # px, longest side of the preview
 default_model = "z_image_turbo_int8_convrot"   # loaded when sd-server has none
-start_command = ["ssh", "linuxbox", "~/llm/sdcpp.sh start"]   # run when sd-server isn't reachable
+start_command = ["ssh", "gpu-host", "~/start-sd-server.sh"]   # run when sd-server isn't reachable
 start_timeout = 150      # seconds to wait for start_command
 input_dirs = ["~/Pictures", "~/Documents/vault"]   # extra folders input images may come from
 
