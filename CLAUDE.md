@@ -78,7 +78,9 @@ A `[models.NAME]` table may also carry `lora` (file names as listed by `list_lor
 
 SenseNova U1.6 runs under sd.cpp's `sensenova-u15` recipe (identical architecture). sd-server's `img_gen` rejects its LoRAs ("no diffusion or text-encoder targets") because the check wants a `model.diffusion_model.` prefix that SenseNova names don't have. Workaround: a copy of the official Python-format LoRA with an extra all-zero 1x1 `conv_in.lora_down.weight`/`conv_in.lora_up.weight` pair, which passes the check and is otherwise ignored.
 
-Each listed model carries `edits: true/false` (`_can_edit`, matched on the recipe id per sd.cpp's docs: Flux.2/3, Qwen Image 2.x, `*-edit`, Kontext) so the LLM knows where `ref_images` instruction edits work; `get_current_model` carries the same flag for the loaded model. Models tend to treat "edit this photo" as img2img, so the `generate_image` description has an EDITING rule up top (ref_images, not init_image; leave strength/size unset). Plain Krea 2 presets are `false`: Krea edits need the separate `krea2-*-edit` recipe.
+Each listed model carries `edits: true/false` (`_can_edit`, matched on the recipe id per sd.cpp's docs: Flux.2/3, Qwen Image 2.x, Ideogram 4.6, `*-edit`, Kontext) so the LLM knows where `ref_images` instruction edits work; `get_current_model` carries the same flag for the loaded model. Models tend to treat "edit this photo" as img2img, so the `generate_image` description has an EDITING rule up top (ref_images, not init_image; leave strength/size unset). Plain Krea 2 presets are `false`: Krea edits need the separate `krea2-*-edit` recipe.
+
+Models trained on a structured prompt carry a `prompt_format` note (`_PROMPT_FORMATS`, by recipe id) in `list_models` and `get_current_model`. Ideogram 4.6 has one: JSON captions with a `bbox` per element, passed as the plain `prompt` string.
 
 A preset counts as loaded only when the server's files match it exactly (`_is_loaded`), so naming a model that's loaded with different files switches it to the preset's files.
 

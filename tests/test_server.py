@@ -841,6 +841,14 @@ class TestFamilyDetection:
         assert got["krea2_turbo_int8_convrot"]["recipe"] == "krea2-turbo"
         assert got["krea2_turbo_int8_convrot"]["models"]["vae"] == "vae/wan_2.1_vae.safetensors"
 
+    def test_ideogram46(self):
+        f = "diffusion_models/ideogram_4.6-Q8_0.gguf"
+        assert self._detect(REAL_FILES + [("diffusion_models", f)])["ideogram_4.6-Q8_0"] == {
+            "recipe": "ideogram4-6", "models": {
+                "diffusion_model": f,
+                "llm": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+                "vae": "vae/flux2-vae.safetensors"}}
+
     def test_sensenova_u16_uses_u15_recipe(self):
         f = "checkpoints/SenseNova-U1.6-8B-MoT-Q4_0.gguf"
         got = self._detect(REAL_FILES + [("checkpoints", f)])
@@ -1122,6 +1130,24 @@ class TestOnDemandStart:
                             [sys.executable, "-c", "import sys; print('GPU busy'); sys.exit(3)"])
         out = _out(await _call("generate_image", {"prompt": "x"}))
         assert "cannot reach sd-server" in out["error"] and "GPU busy" in out["error"]
+
+
+def test_prompt_format_shown_only_where_needed():
+    def describe(recipe):
+        return S._describe_preset("m", {"recipe": recipe, "recipe_info": {}}, None)
+
+    assert "bbox" in describe("ideogram4-6")["prompt_format"]
+    assert "prompt_format" not in describe("z-image-turbo")
+
+
+@pytest.mark.parametrize("prompt,expected", [
+    ("a cat", "a cat"),
+    ('{"high_level_description": "A jazz poster"}', "A jazz poster"),
+    ("{not json", "{not json"),
+    ('{"other": 1}', '{"other": 1}'),
+])
+def test_prompt_summary(prompt, expected):
+    assert S._prompt_summary(prompt) == expected
 
 
 def test_can_edit_flags_by_recipe():

@@ -307,6 +307,18 @@ def _build_request_body(
 _SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
 
+def _prompt_summary(prompt: str) -> str:
+    """Readable text for file names and alt text, also for JSON prompts."""
+    if prompt.lstrip().startswith("{"):
+        try:
+            summary = json.loads(prompt).get("high_level_description")
+        except ValueError:
+            summary = None
+        if isinstance(summary, str) and summary.strip():
+            return summary
+    return prompt
+
+
 def _slugify(text: str, max_len: int = 40) -> str:
     slug = _SAFE_SLUG_RE.sub("_", text.strip().lower()).strip("_.")
     return (slug[:max_len] or "img").rstrip("_.")
@@ -484,6 +496,9 @@ _FAMILY_RULES: list[dict[str, Any]] = [
                "vae": ("vae", r"flux[-_.]?2")}},
     {"recipe": "flux3-klein-base", "main": (_DM, r"flux[-_.]?3.*klein.*base"),
      "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?4b"),
+               "vae": ("vae", r"flux[-_.]?2")}},
+    {"recipe": "ideogram4-6", "main": (_DM, r"ideogram[-_.]?v?4[-_.]6"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?8b"),
                "vae": ("vae", r"flux[-_.]?2")}},
     # Bundled checkpoint (no separate encoder/VAE). U1.6 has U1.5's exact
     # architecture and runs under the same recipe.
@@ -668,7 +683,31 @@ def _resolve_model_name(query: str, catalog: dict[str, Any]) -> tuple[str | None
 # shirt pink"), per sd.cpp's docs/models/*.md. sd-server doesn't advertise
 # this per recipe, so it's matched on the recipe id. Krea 2 edits only via its
 # separate krea2-*-edit recipes, which the plain Krea presets don't load.
-_EDIT_RECIPE_RE = re.compile(r"^(flux2|flux3|qwen-image-2)|edit|kontext")
+_EDIT_RECIPE_RE = re.compile(r"^(flux2|flux3|qwen-image-2|ideogram4-6)|edit|kontext")
+
+# How to write prompts for models trained on a structured format, shown to the
+# caller by list_models / get_current_model. Ideogram: docs/prompting.md in
+# github.com/ideogram-oss/ideogram4.6.
+_PROMPT_FORMATS = {
+    "ideogram4-6": (
+        "Plain text works, but for new images, above all posters, text or a "
+        "specific layout, pass `prompt` as a JSON string with exactly these keys "
+        'in this order: {"high_level_description": "1-2 sentences", '
+        '"style_description": {"aesthetics": "...", "lighting": "...", '
+        '"medium": "graphic_design", "art_style": "...", '
+        '"color_palette": ["#16264C"]}, "compositional_deconstruction": '
+        '{"background": "...", "elements": [{"type": "obj", "bbox": [70,110,545,890], '
+        '"desc": "..."}, {"type": "text", "bbox": [110,170,450,830], '
+        '"text": "exact words\\nwith line breaks", "desc": "font, colour, alignment"}]}}. '
+        "bbox is [y_min, x_min, y_max, x_max] on a 0-1000 grid from the top left, "
+        "whatever the image size; it places the element precisely. Put each piece "
+        "of text in its own element, break long quotes into short lines with \\n, "
+        "and describe a panel behind text as an obj with a larger bbox. For photos "
+        'use "photo": "camera/lens" right after lighting, then "medium": '
+        '"photograph", and no art_style. Hex colours are uppercase. For edits with '
+        "ref_images, just describe the change in plain text."
+    ),
+}
 
 
 def _can_edit(recipe: str) -> bool:
@@ -688,6 +727,8 @@ def _describe_preset(name: str, p: dict[str, Any], current: str | None) -> dict[
         out["default_size"] = f"{d['width']}x{d['height']}"
     if d.get("steps"):
         out["default_steps"] = d["steps"]
+    if fmt := _PROMPT_FORMATS.get(p["recipe"]):
+        out["prompt_format"] = fmt
     if own := (_config_models.get(name) or {}).get("lora"):
         out["default_lora"] = [e["path"] for e in own]
     if name == _default_model:
@@ -1125,7 +1166,9 @@ async def generate_image(
     each image (longest side capped) so you can check what you made.
 
     Args:
-        prompt: The text prompt to generate from. Required.
+        prompt: The text prompt to generate from. Required. If the model has
+                a `prompt_format` in list_models() / get_current_model(),
+                follow it (e.g. Ideogram places text with bounding boxes).
         negative_prompt: Things to avoid in the image.
         width, height: Image dimensions. Omit to use the model's default (usually 512 or 1024).
         steps: Sampling steps. Omit to use the server default.
@@ -1341,7 +1384,7 @@ async def generate_image(
     if not images:
         return {"error": "completed job returned no images", "job_id": job_id}
 
-    prefix = filename_prefix or _slugify(prompt)
+    prefix = filename_prefix or _slugify(_prompt_summary(prompt))
     actual_format = result.get("output_format") or output_format
     paths = _write_images(images, out_dir, actual_format, prefix)
 
@@ -1375,7 +1418,7 @@ async def generate_image(
 
     if inline is None:
         inline = _inline_default
-    alt = _markdown_alt(filename_prefix or prompt)
+    alt = _markdown_alt(filename_prefix or _prompt_summary(prompt))
     meta["display_markdown"] = [f"![{alt}](<{p}>)" for p in paths]
     content: list[TextContent | ImageContent] = [
         TextContent(type="text", text=json.dumps(meta)),
@@ -1423,6 +1466,8 @@ async def get_current_model() -> dict[str, Any]:
     out = {**info, "loaded": True, "preset": name}
     if recipe:
         out["edits"] = _can_edit(recipe)
+        if fmt := _PROMPT_FORMATS.get(recipe):
+            out["prompt_format"] = fmt
     return out
 
 
