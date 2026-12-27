@@ -54,7 +54,8 @@ MAX_INPUT_IMAGE_SIZE = 20 * 1024 * 1024  # 20 MB per input image
 DEFAULT_INLINE_MAX_SIDE = 1024  # px; previews are never upscaled
 INLINE_JPEG_QUALITY = 85
 
-# Video. One pixel budget (~0.41 MP) in three shapes, multiples of 32; length is
+# Video. One pixel budget (~0.41 MP); a first/last frame sets its own shape
+# within it (_size_like). Sides are multiples of 32. Length is
 # capped because longer clips run a 16 GB card out of memory.
 VIDEO_SIZES = {"landscape": (864, 480), "portrait": (480, 864), "square": (640, 640)}
 DEFAULT_VIDEO_SECONDS = 5.0
@@ -1583,14 +1584,20 @@ def _load_frame(value: str) -> Image.Image:
         raise ValueError(f"cannot read image: {e}") from e
 
 
-def _pick_orientation(width: int, height: int) -> str:
-    """The VIDEO_SIZES shape that crops an image of this size the least."""
-    def loss(shape: str) -> float:
-        w, h = VIDEO_SIZES[shape]
-        r = (width / height) / (w / h)
+def _size_like(width: int, height: int) -> tuple[int, int]:
+    """The video size closest to an image's proportions, within the VIDEO_SIZES pixel budget.
+
+    Sides are multiples of 32 from 480 to 864, so anything wider than 1.8:1 is cropped.
+    """
+    budget = max(w * h for w, h in VIDEO_SIZES.values())
+    sides = range(480, 864 + 1, 32)
+    sizes = [(w, h) for w in sides for h in sides if 0.92 * budget <= w * h <= budget]
+
+    def mismatch(size: tuple[int, int]) -> float:
+        r = (width / height) / (size[0] / size[1])
         return max(r, 1 / r)
 
-    return min(VIDEO_SIZES, key=loss)
+    return min(sizes, key=mismatch)
 
 
 def _encode_frame(img: Image.Image, size: tuple[int, int]) -> str:
@@ -1748,10 +1755,11 @@ async def generate_video(
                      generated works.
         last_frame: Image the video ends on. Can be used with or without
                     first_frame.
-        orientation: "landscape", "portrait" or "square". Omit it to match the
-                     first (or last) frame, or for landscape without one.
-                     Images are center-cropped to fit. Sizes are fixed at
-                     864x480, 480x864 and 640x640.
+        orientation: "landscape" (864x480), "portrait" (480x864) or "square"
+                     (640x640). OMIT it with a first or last frame: the
+                     video then keeps that image's own proportions. Setting it
+                     center-crops the image. Without frames the default is
+                     landscape.
         seed: RNG seed; -1 = random.
         model: A model with kind "video" from list_models(). Omit unless the
                user asks for a specific one.
@@ -1806,7 +1814,7 @@ async def generate_video(
     preset = catalog["presets"][name]
     recipe = preset["recipe_info"]
     guide = first or last
-    size = VIDEO_SIZES[orientation or (_pick_orientation(*guide.size) if guide else "landscape")]
+    size = _size_like(*guide.size) if guide and not orientation else VIDEO_SIZES[orientation or "landscape"]
     frames, fps = _video_frames(seconds, recipe)
     body: dict[str, Any] = {
         "prompt": prompt, "negative_prompt": "", "seed": seed,

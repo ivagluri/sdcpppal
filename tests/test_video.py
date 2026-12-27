@@ -137,11 +137,16 @@ class TestFrames:
     def test_recipe_without_constraints(self):
         assert S._video_frames(5, {"defaults": {"fps": 16}}) == (80, 16)
 
-    @pytest.mark.parametrize("size,shape", [
-        ((1920, 1080), "landscape"), ((1080, 1920), "portrait"), ((1000, 1000), "square"), ((832, 1216), "portrait"), ((900, 1000), "square"),
-        ((768, 1344), "portrait")])
-    def test_orientation_from_image(self, size, shape):
-        assert S._pick_orientation(*size) == shape
+    @pytest.mark.parametrize("image,video", [
+        ((768, 1024), (544, 736)), ((1024, 768), (736, 544)), ((832, 1216), (512, 768)), ((1024, 1024), (640, 640)),
+        ((1920, 1080), (864, 480)), ((1080, 1920), (480, 864)), ((1170, 2532), (480, 864)), ((4000, 1000), (864, 480))])
+    def test_size_follows_the_image(self, image, video):
+        assert S._size_like(*image) == video
+
+    def test_every_shape_fits_the_measured_budget(self):
+        for w in range(300, 3000, 90):
+            a, b = S._size_like(w, 1000)
+            assert a % 32 == b % 32 == 0 and 0.92 * 864 * 480 <= a * b <= 864 * 480
 
 
 def test_detects_hyperflow_with_either_encoder():

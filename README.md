@@ -131,7 +131,7 @@ By default, images go to `$XDG_DATA_HOME/sdcpppal/outputs` (i.e. `~/.local/share
 
 ## Video
 
-`generate_video` makes 5 to 13 second clips with sound, from text or from a first and/or last frame. The shape follows the input image or `orientation`: landscape 864x480, portrait 480x864 or square 640x640, all about the same number of pixels. Steps and frame rate are fixed. Clips are saved as MP4 when sd-server has FFmpeg.
+`generate_video` makes 5 to 13 second clips with sound, from text or from a first and/or last frame. A clip made from an image keeps that image's proportions (a 3:4 picture gives 544x736); otherwise `orientation` picks landscape 864x480, portrait 480x864 or square 640x640. All use about the same number of pixels. Steps and frame rate are fixed. Clips are saved as MP4 when sd-server has FFmpeg.
 
 [HyperFlow H3 Flash](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash) FL2VA is detected automatically once these files are in sd-server's model folders (check its license, which excludes several countries):
 

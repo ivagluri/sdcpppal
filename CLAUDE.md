@@ -150,7 +150,7 @@ Older servers lack these fields; the status line then just gets shorter.
 
 ### Video: `generate_video`, `check_video`, `cancel_video`
 
-Deliberately few knobs: prompt, first/last frame, seconds, orientation. Size is one pixel budget (~0.41 MP) in three shapes (`VIDEO_SIZES`: 864x480, 480x864, 640x640), so memory use and the length cap are the same for each, and steps, sigmas and fps come from the recipe. Those are sent on every request (`_apply_recipe_defaults`), because distilled video models only work with their own schedule.
+Deliberately few knobs: prompt, first/last frame, seconds, orientation. Size is one pixel budget (~0.41 MP) so memory use and the length cap barely depend on shape: `VIDEO_SIZES` (864x480, 480x864, 640x640) for `orientation`, or `_size_like`, which matches the first/last frame's proportions when `orientation` is omitted, and steps, sigmas and fps come from the recipe. Those are sent on every request (`_apply_recipe_defaults`), because distilled video models only work with their own schedule.
 
 - **Length:** `_video_frames` rounds to the nearest point on the recipe's `video_constraints` grid (17n+5 for MiniMax-H3). The 13 s default cap (`video_max_seconds`) is measured on a 5060 Ti 16GB: 15.1 s fit on a fresh sd-server but ran out of memory on one that had been up for two days, 14.4 s fit on that one.
 - **Frames:** turned upright per EXIF and center-cropped here, so the shape sent always matches the image sent.
