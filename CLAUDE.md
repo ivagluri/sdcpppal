@@ -16,7 +16,9 @@ Internal documentation for sdcpppal development.
 │                                                     │
 │  ┌──────────────────┐  ┌──────────────────────┐    │
 │  │ generate_image   │  │ get_capabilities     │    │
-│  └────────┬─────────┘  │ list_samplers        │    │
+│  │ generate_video   │  │ list_samplers        │    │
+│  │ check/cancel_video│ │                      │    │
+│  └────────┬─────────┘  │                      │    │
 │           │            │ list_schedulers      │    │
 │           │            │ list_loras           │    │
 │           │            │ get_current_model    │    │
@@ -36,6 +38,7 @@ Internal documentation for sdcpppal development.
 │         sd-server (stable-diffusion.cpp)            │
 │                                                     │
 │  POST /sdcpp/v1/img_gen    → 202 + job_id           │
+│  POST /sdcpp/v1/vid_gen    → 202 + job_id           │
 │  GET  /sdcpp/v1/jobs/{id}  → status snapshot        │
 │  GET  /sdcpp/v1/capabilities                        │
 └─────────────────────────────────────────────────────┘
@@ -50,6 +53,7 @@ sdcpppal/
 │   └── server.py         # MCP server + all logic
 ├── tests/
 │   ├── test_server.py         # Unit tests (no sd-server)
+│   ├── test_video.py          # Unit tests for the video tools
 │   └── test_connectivity.py   # Manual: live sd-server smoke test
 └── pyproject.toml
 ```
@@ -144,9 +148,22 @@ Each `generate_image` result has a `status_line` (also in the display reminder, 
 
 Older servers lack these fields; the status line then just gets shorter.
 
-### No cancel tool in v0.1
+### Video: `generate_video`, `check_video`, `cancel_video`
 
-The `cancel_generating` feature flag is typically `false` on sd-server — cancellation only works while a job is still queued. Since `generate_image` is a blocking MCP call, there's no separate client to issue a cancel from, so we skip the tool entirely in v0.1. Add an async-trio (`submit_image_job` / `get_job` / `cancel_job`) later if needed.
+Deliberately few knobs: prompt, first/last frame, seconds, orientation. Size is one pixel budget (~0.41 MP) in three shapes (`VIDEO_SIZES`: 864x480, 480x864, 640x640), so memory use and the length cap are the same for each, and steps, sigmas and fps come from the recipe. Those are sent on every request (`_apply_recipe_defaults`), because distilled video models only work with their own schedule.
+
+- **Length:** `_video_frames` rounds to the nearest point on the recipe's `video_constraints` grid (17n+5 for MiniMax-H3). The 13 s default cap (`video_max_seconds`) is measured on a 5060 Ti 16GB: 15.1 s fit on a fresh sd-server but ran out of memory on one that had been up for two days, 14.4 s fit on that one.
+- **Frames:** turned upright per EXIF and center-cropped here, so the shape sent always matches the image sent.
+- **Waiting:** `generate_video` blocks up to `wait` seconds, then returns `status: running` and a `job_id`. `_video_jobs` keeps what `check_video` needs to save the clip; it's in memory, so a job from an earlier process is saved with default names. If the client gave up on the call and never saw the id, `check_video()` without one takes the latest job.
+- **Previews:** MCP has no video content type. The result carries a markdown link (`display_markdown`) and, when ffmpeg is found, a contact sheet of six frames.
+- **Image vs video models:** a preset is video when its recipe has `defaults.video_frames`; `list_models` shows this as `kind`, and each tool only resolves names of its own kind. A video leaves its model loaded, so `generate_video` saves the image model it replaced (`last_image_model` next to `models.json`) and `generate_image` switches back to it when `model` is omitted (`_image_model_to_restore`).
+- **New files:** sd-server scans its folders at startup only. An unknown model name triggers one `POST /sdcpp/v1/models/refresh` before failing.
+
+Not covered: Ref2V, control video, video LoRAs, and joining clips (sd.cpp's `minimax-h3-av-continuation.dgl` template does that through `/sdcpp/v1/dgl/jobs`).
+
+### No cancel tool for images
+
+`generate_image` is a blocking MCP call, so there's no separate client to issue a cancel from. Current sd-server builds can cancel a running job (`features.cancel_generating`), older ones only a queued one.
 
 ### Safety Limits
 
@@ -169,7 +186,7 @@ The `cancel_generating` feature flag is typically `false` on sd-server — cance
 uv sync --all-extras
 
 # Unit tests (no sd-server needed)
-uv run pytest tests/test_server.py -v
+uv run pytest tests/test_server.py tests/test_video.py -v
 
 # Live smoke test (requires running sd-server)
 uv run python tests/test_connectivity.py
@@ -209,6 +226,7 @@ inline_max_side = 1024   # px, longest side of the preview
 default_model = "z_image_turbo_int8_convrot"   # loaded when sd-server has none
 start_command = ["ssh", "gpu-host", "~/start-sd-server.sh"]   # run when sd-server isn't reachable
 start_timeout = 150      # seconds to wait for start_command
+video_max_seconds = 13   # longest clip generate_video accepts
 input_dirs = ["~/Pictures", "~/Documents/vault"]   # extra folders input images may come from
 
 [models.my-anima]        # optional: pin a preset by hand
@@ -236,6 +254,6 @@ CLI flags override config file values:
 
 - `sd-server` holds one model at a time; switching via `img_gen`'s `model` field reloads weights.
 - Job snapshots use epoch-ms timestamps on current builds.
-- `features.cancel_generating` is usually `false`; only queued jobs can be cancelled. Plan async-trio accordingly if we add one.
+- `features.cancel_generating` is `true` on current builds; older ones can only cancel queued jobs.
 - LoRA: `<lora:...>` prompt tags are intentionally unsupported — use the `lora` array.
 - Model-specific sampler/scheduler lists: always discover via `/sdcpp/v1/capabilities` rather than shipping a static list.

@@ -687,7 +687,7 @@ class TestModelPresets:
         out = r.structuredContent
         assert out["loaded"] == "z_image_turbo"
         assert out["models"] == [{
-            "name": "z_image_turbo", "family": "Z-Image Turbo", "loaded": True, "edits": False,
+            "name": "z_image_turbo", "family": "Z-Image Turbo", "kind": "image", "loaded": True, "edits": False,
             "default_size": "1024x1024", "default_steps": 9,
         }]
         assert "z_image_turbo" in S._load_learned()
@@ -1232,7 +1232,7 @@ class TestStatusLine:
             return {"id": "j1"}
 
         async def get(path):
-            return next(jobs)
+            return next(jobs) if "/jobs/" in path else {}
 
         async def nap(_):
             pass

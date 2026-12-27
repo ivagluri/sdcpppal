@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import time
 import tomllib
 from pathlib import Path
@@ -26,6 +27,7 @@ from dotenv import load_dotenv
 from fastmcp import Context, FastMCP
 from fastmcp.tools import ToolResult
 from mcp.types import ImageContent, TextContent, ToolAnnotations
+from PIL import Image, ImageOps
 
 from sdcpppal import __version__
 
@@ -51,6 +53,16 @@ MAX_INPUT_IMAGE_SIZE = 20 * 1024 * 1024  # 20 MB per input image
 # Inline previews returned as MCP image content alongside the saved files.
 DEFAULT_INLINE_MAX_SIDE = 1024  # px; previews are never upscaled
 INLINE_JPEG_QUALITY = 85
+
+# Video. One pixel budget (~0.41 MP) in three shapes, multiples of 32; length is
+# capped because longer clips run a 16 GB card out of memory.
+VIDEO_SIZES = {"landscape": (864, 480), "portrait": (480, 864), "square": (640, 640)}
+DEFAULT_VIDEO_SECONDS = 5.0
+MIN_VIDEO_SECONDS = 5.0
+DEFAULT_VIDEO_MAX_SECONDS = 13.0
+DEFAULT_VIDEO_WAIT = 600.0  # seconds a video tool blocks before handing back a job id
+MAX_VIDEO_WAIT = 780.0
+VIDEO_POLL_INTERVAL = 1.0
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 
@@ -402,8 +414,6 @@ def _inline_preview(data: bytes, max_side: int) -> tuple[str, str]:
     original bytes are passed through with a mime type guessed from magic.
     """
     try:
-        from PIL import Image
-
         with Image.open(io.BytesIO(data)) as im:
             im.load()
             if max(im.size) > max_side > 0:
@@ -500,6 +510,17 @@ _FAMILY_RULES: list[dict[str, Any]] = [
     {"recipe": "ideogram4-6", "main": (_DM, r"ideogram[-_.]?v?4[-_.]6"),
      "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?8b"),
                "vae": ("vae", r"flux[-_.]?2")}},
+    # Video. The 4B encoder needs a connector that maps it onto the 32B one
+    # MiniMax-H3 was trained with; the 32B encoder needs none.
+    {"recipe": "hyperflow-h3-flash-fl2va", "main": (_DM, r"fl2va.*hyperflow|hyperflow.*fl2va"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?4b"),
+               "embeddings_connectors": ("text_encoders", r"mmh3-4b-clipproj|p-h3-image_text_connector"),
+               "vae": ("vae", r"minimax_h3_video_vae"),
+               "audio_vae": ("vae", r"minimax_h3_audio_vae")}},
+    {"recipe": "hyperflow-h3-flash-fl2va", "main": (_DM, r"fl2va.*hyperflow|hyperflow.*fl2va"),
+     "slots": {"llm": ("text_encoders", r"qwen_?3[-_]?vl[-_]?32b.*minimax"),
+               "vae": ("vae", r"minimax_h3_video_vae"),
+               "audio_vae": ("vae", r"minimax_h3_audio_vae")}},
     # Bundled checkpoint (no separate encoder/VAE). U1.6 has U1.5's exact
     # architecture and runs under the same recipe.
     {"recipe": "sensenova-u15", "main": ("checkpoints", r"sensenova[-_.]?u1[-_.]?[56]"),
@@ -633,6 +654,86 @@ async def _model_catalog() -> dict[str, Any]:
     return {"current": current, "current_models": current_models, "presets": presets}
 
 
+def _is_video(preset: dict[str, Any]) -> bool:
+    """Video recipes declare a default frame count (sd-server requires it of them)."""
+    return bool((preset["recipe_info"].get("defaults") or {}).get("video_frames"))
+
+
+def _only(catalog: dict[str, Any], *, video: bool) -> dict[str, Any]:
+    """The catalog limited to video presets, or to image presets."""
+    return {**catalog, "presets": {n: p for n, p in catalog["presets"].items() if _is_video(p) == video}}
+
+
+async def _find_model(query: str, *, video: bool) -> tuple[str | None, dict[str, Any], str | None]:
+    """Resolve a model name among video or image presets: (name, catalog, error).
+
+    sd-server scans its folders at startup, so when the name is unknown it is
+    asked to rescan once before giving up.
+    """
+    catalog = await _model_catalog()
+    name, err = _resolve_model_name(query, _only(catalog, video=video))
+    if name is None and _resolve_model_name(query, _only(catalog, video=not video))[0]:
+        kind, tool = ("an image", "generate_image") if video else ("a video", "generate_video")
+        return None, catalog, f"'{query}' is {kind} model; use {tool} for it. " + _model_names_hint(
+            _only(catalog, video=video)
+        )
+    if name is None and err and err.startswith("unknown model") and await _rescan_models():
+        catalog = await _model_catalog()
+        name, err = _resolve_model_name(query, _only(catalog, video=video))
+    return name, catalog, err
+
+
+async def _rescan_models() -> bool:
+    try:
+        await _post_json("/sdcpp/v1/models/refresh", {})
+        return True
+    except (httpx.HTTPError, ValueError):
+        return False  # older server
+
+
+# A video leaves its model loaded, and sd-server can't make images with it. The
+# image model it replaced is remembered on disk (the client may restart us).
+
+
+def _last_image_model_path() -> Path:
+    return _presets_path().with_name("last_image_model")
+
+
+def _remember_image_model(name: str) -> None:
+    try:
+        path = _last_image_model_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    except OSError as e:
+        logger.warning("could not save the last image model: %s", e)
+
+
+async def _image_model_to_restore() -> tuple[str | None, str | None]:
+    """(image model to switch back to, error) when a video model is loaded, else (None, None)."""
+    status = await _get_json("/sdcpp/v1/models/status")
+    if status.get("state") != "configured" or not _VIDEO_RECIPE_RE.search(status.get("recipe") or ""):
+        return None, None
+    catalog = _only(await _model_catalog(), video=False)
+    try:
+        last = _last_image_model_path().read_text().strip()
+    except OSError:
+        last = ""
+    for name in (last, _default_model):
+        if name and name in catalog["presets"]:
+            return name, None
+    return None, (
+        "sd-server has a video model loaded, which can't make images. Call generate_image "
+        "again with model=<name>. " + _model_names_hint(catalog)
+    )
+
+
+# Cheap test on the loaded recipe id, so ordinary image requests don't need the
+# whole catalog. minimax-h3-image is an image recipe.
+_VIDEO_RECIPE_RE = re.compile(
+    r"^(hyperflow|hunyuan-video|lingbot-video|ltx|wan2|minimax-h3-(fl2va|ref2va))"
+)
+
+
 def _is_loaded(name: str, catalog: dict[str, Any]) -> bool:
     """True when `name` is loaded with exactly the preset's files."""
     preset = catalog["presets"].get(name)
@@ -720,9 +821,15 @@ def _describe_preset(name: str, p: dict[str, Any], current: str | None) -> dict[
     out: dict[str, Any] = {
         "name": name,
         "family": info.get("name") or p["recipe"],
+        "kind": "image",
         "loaded": False,
         "edits": _can_edit(p["recipe"]),
     }
+    if _is_video(p):
+        # Size and steps are fixed by generate_video, so they're not listed.
+        out.update(kind="video", max_seconds=_video_max_seconds)
+        out.pop("edits")
+        return out
     if d.get("width") and d.get("height"):
         out["default_size"] = f"{d['width']}x{d['height']}"
     if d.get("steps"):
@@ -1277,7 +1384,7 @@ async def generate_image(
     async def _select(query: str, catalog: dict[str, Any]) -> str | None:
         """Attach a model switch to body. Returns an error string or None."""
         nonlocal switched_to, resolved_model
-        name, err = _resolve_model_name(query, catalog)
+        name, err = _resolve_model_name(query, _only(catalog, video=False))
         if err:
             return err
         assert name is not None
@@ -1299,12 +1406,21 @@ async def generate_image(
                 return f"cannot use model '{name}': {e}"
         return None
 
+    if not model:
+        try:
+            model, err = await _image_model_to_restore()
+        except httpx.RequestError as e:
+            return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
+        except (httpx.HTTPError, ValueError):
+            err = None  # older server without model status
+        if err:
+            return {"error": err}
     if model:
         try:
-            catalog = await _model_catalog()
+            _, catalog, err = await _find_model(model, video=False)
         except (httpx.HTTPError, ValueError) as e:
             return {"error": f"cannot read sd-server model catalog: {e}"}
-        if err := await _select(model, catalog):
+        if err := err or await _select(model, catalog):
             return {"error": err}
     else:
         try:
@@ -1327,6 +1443,7 @@ async def generate_image(
                     catalog = await _model_catalog()
                 except (httpx.HTTPError, ValueError):
                     catalog = {"current": None, "presets": {}}
+                catalog = _only(catalog, video=False)
                 if attempt == 1 and _default_model and _default_model in catalog["presets"]:
                     if ctx is not None:
                         try:
@@ -1432,6 +1549,341 @@ async def generate_image(
     return ToolResult(content=content, structured_content=meta)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Video
+# ─────────────────────────────────────────────────────────────────────────────
+
+_video_max_seconds: float = DEFAULT_VIDEO_MAX_SECONDS
+
+# Video jobs submitted by this process, oldest first: what's needed to save the
+# clip later, plus the finished result so asking twice doesn't save it twice.
+_video_jobs: dict[str, dict[str, Any]] = {}
+
+VIDEO_DISPLAY_RULE = (
+    "The user CANNOT see the video until you link it. Put this line in your "
+    "reply exactly as written:"
+)
+
+
+def _video_frames(seconds: float, recipe: dict[str, Any]) -> tuple[int, int]:
+    """(frame count, fps) for a clip length, on the frame grid the model needs."""
+    c = recipe.get("video_constraints") or {}
+    fps = int(c.get("fixed_fps") or (recipe.get("defaults") or {}).get("fps") or 24)
+    step, offset = int(c.get("frame_step") or 1), int(c.get("frame_offset") or 0)
+    n = max(0, round((seconds * fps - offset) / step))
+    return max(offset + n * step, int(c.get("min_frames") or 1)), fps
+
+
+def _load_frame(value: str) -> Image.Image:
+    """An input image, turned upright (phone photos store rotation as metadata)."""
+    try:
+        img = Image.open(io.BytesIO(base64.b64decode(_resolve_input_image(value))))
+        return ImageOps.exif_transpose(img).convert("RGB")
+    except OSError as e:
+        raise ValueError(f"cannot read image: {e}") from e
+
+
+def _pick_orientation(width: int, height: int) -> str:
+    """The VIDEO_SIZES shape that crops an image of this size the least."""
+    def loss(shape: str) -> float:
+        w, h = VIDEO_SIZES[shape]
+        r = (width / height) / (w / h)
+        return max(r, 1 / r)
+
+    return min(VIDEO_SIZES, key=loss)
+
+
+def _encode_frame(img: Image.Image, size: tuple[int, int]) -> str:
+    buf = io.BytesIO()
+    ImageOps.fit(img, size, Image.Resampling.LANCZOS).save(buf, "PNG")
+    return base64.standard_b64encode(buf.getvalue()).decode()
+
+
+async def _video_format() -> str:
+    """mp4 when the server can write it (it needs FFmpeg), else its first choice."""
+    formats = ((await _get_json("/sdcpp/v1/capabilities")).get("output_formats_by_mode") or {}).get("vid_gen") or []
+    return "mp4" if "mp4" in formats or not formats else str(formats[0])
+
+
+async def _contact_sheet(path: Path, frame_count: int) -> tuple[str, str] | None:
+    """Six frames of the clip in one JPEG, or None without ffmpeg.
+
+    Lets a vision model check its work; MCP has no video content type.
+    """
+    ffmpeg = shutil.which("ffmpeg") or shutil.which("ffmpeg", path="/opt/homebrew/bin:/usr/local/bin")
+    if not ffmpeg:
+        return None
+    every = max(1, (frame_count - 1) // 5)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-v", "error", "-i", str(path),
+            "-vf", f"select='not(mod(n,{every}))',scale=512:512:force_original_aspect_ratio=decrease,tile=3x2",
+            "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return None
+    except OSError:
+        return None
+    if proc.returncode != 0 or not out:
+        logger.warning("ffmpeg preview failed: %s", err.decode(errors="replace")[-300:])
+        return None
+    return _inline_preview(out, max(_inline_max_side, 1024))
+
+
+def _video_result(meta: dict[str, Any], sheet: tuple[str, str] | None) -> ToolResult:
+    content: list[TextContent | ImageContent] = [
+        TextContent(type="text", text=json.dumps(meta)),
+        TextContent(type="text", text=f"{VIDEO_DISPLAY_RULE}\n{meta['display_markdown']}\n\n{meta['status_line']}"),
+    ]
+    if sheet:
+        content.append(TextContent(type="text", text="Frames from the clip, in order (only you can see this):"))
+        content.append(ImageContent(type="image", data=sheet[0], mimeType=sheet[1]))
+    return ToolResult(content=content, structured_content=meta)
+
+
+async def _finish_video(job_id: str, wait: float, ctx: Context | None) -> ToolResult | dict[str, Any]:
+    """Wait for a video job and save the clip, or hand back the job id when time runs out."""
+    info = _video_jobs.setdefault(job_id, {})
+    if done := info.get("result"):
+        return _video_result(*done)
+    stats = info.setdefault("stats", _RunStats())
+    try:
+        job = await _poll_job(
+            job_id, timeout=min(max(wait, 0.0), MAX_VIDEO_WAIT), ctx=ctx,
+            poll_interval=VIDEO_POLL_INTERVAL, stats=stats,
+        )
+    except TimeoutError:
+        return {
+            "status": "running", "job_id": job_id,
+            "next": "The video is still rendering. Call check_video with this job_id to wait for it and save it.",
+        }
+    except (httpx.HTTPError, RuntimeError) as e:
+        return {"error": f"polling failed: {e}", "job_id": job_id}
+
+    status = job.get("status")
+    if status != "completed":
+        err = job.get("error") or {}
+        out = {"error": err.get("message") or f"job {status}", "error_code": err.get("code"),
+               "status": status, "job_id": job_id}
+        if "compute failed" in out["error"] or "memory" in out["error"]:
+            out["hint"] = (
+                "sd-server most likely ran out of GPU memory. Try a shorter clip; "
+                "restarting sd-server can also free memory it holds on to."
+            )
+        return out
+
+    result = job.get("result") or {}
+    if not result.get("b64_json"):
+        return {"error": "completed job returned no video", "job_id": job_id}
+    # `info` is empty when another process (or an earlier run) submitted the job.
+    prompt = info.get("prompt") or ""
+    prefix = info.get("prefix") or "video"
+    fmt = result.get("output_format") or "mp4"
+    try:
+        out_dir = info.get("out_dir") or resolve_output_dir(None)
+        (path,) = _write_images([result], out_dir, fmt, prefix)
+    except (OSError, ValueError) as e:
+        return {"error": f"cannot save the video: {e}", "job_id": job_id}
+
+    frames, fps = int(result.get("frame_count") or 0), result.get("fps") or 24
+    seconds = round(frames / fps, 1)
+    used = _used_settings(result.get("generation_info"))
+    timing = {"seconds_per_step": stats.seconds_per_step(), "stage_seconds": stats.stage_seconds()}
+    duration = _job_duration_seconds(job)
+    line = _status_line(info.get("model"), used, timing, duration, bool(info.get("switched")))
+    meta = {
+        "status": status, "path": str(path), "job_id": job_id, "model": info.get("model"),
+        "seconds": seconds, "frames": frames, "fps": fps, "prompt": prompt,
+        "duration_seconds": duration, "used": used, "timing": timing,
+        "status_line": f"{seconds:g}s video · {line}",
+        "display_markdown": f"[{_markdown_alt(info.get('title') or 'video')}](<{path}>)",
+    }
+    sheet = await _contact_sheet(path, frames) if info.get("inline", _inline_default) else None
+    info["result"] = (meta, sheet)
+    return _video_result(meta, sheet)
+
+
+@mcp.tool(timeout=MAX_VIDEO_WAIT + READONLY_TOOL_TIMEOUT)
+async def generate_video(
+    prompt: str,
+    seconds: float = DEFAULT_VIDEO_SECONDS,
+    first_frame: str | None = None,
+    last_frame: str | None = None,
+    orientation: str | None = None,
+    seed: int = -1,
+    model: str | None = None,
+    output_dir: str | None = None,
+    filename_prefix: str | None = None,
+    inline: bool | None = None,
+    wait: float = DEFAULT_VIDEO_WAIT,
+    ctx: Context | None = None,
+) -> ToolResult | dict[str, Any]:
+    """Generate a short video with sound from a prompt, optionally animating an image.
+
+    SLOW: expect minutes, growing with length (about 20 s of rendering per
+    second of video on a mid-range GPU). Only call it when the user asks for a
+    video, and make one clip at a time. Keep the default length unless they
+    ask for more.
+
+    REQUIRED AFTER EVERY CALL: the user cannot see the video until you link
+    it. Put the result's `display_markdown` line in your reply.
+
+    If the result says "status": "running", the clip isn't lost: call
+    check_video with its job_id. Do NOT call generate_video again.
+
+    Args:
+        prompt: Describe the scene, the motion, the camera and the sound, in
+                plain sentences ("... The camera slowly pushes in. Rain and
+                distant traffic."). When animating an image, describe what
+                happens next rather than what the image shows.
+        seconds: Clip length, 5 up to the model's `max_seconds` in
+                 list_models() (13 by default). Rounded to what the model
+                 supports.
+        first_frame: Image the video starts from ("animate this picture").
+                     ABSOLUTE file path, base64 or data URL; an image you just
+                     generated works.
+        last_frame: Image the video ends on. Can be used with or without
+                    first_frame.
+        orientation: "landscape", "portrait" or "square". Omit it to match the
+                     first (or last) frame, or for landscape without one.
+                     Images are center-cropped to fit. Sizes are fixed at
+                     864x480, 480x864 and 640x640.
+        seed: RNG seed; -1 = random.
+        model: A model with kind "video" from list_models(). Omit unless the
+               user asks for a specific one.
+        output_dir: Where to save the video. Use an ABSOLUTE path inside the
+                    user's workspace when they should keep or open the file.
+        filename_prefix: Filename stem. Defaults to a slug of the prompt.
+        inline: Also return a few frames for you to check (default: on, when
+                ffmpeg is installed).
+        wait: Seconds to wait before returning a job_id instead of the video
+              (max 780). 0 returns at once.
+
+    Returns `path`, `seconds`, `status_line` and `display_markdown`.
+    """
+    if not prompt or not prompt.strip():
+        return {"error": "prompt cannot be empty"}
+    if not MIN_VIDEO_SECONDS <= seconds <= _video_max_seconds:
+        return {"error": f"seconds must be between {MIN_VIDEO_SECONDS:g} and {_video_max_seconds:g}"}
+    if orientation is not None and orientation not in VIDEO_SIZES:
+        return {"error": f"orientation must be one of: {', '.join(VIDEO_SIZES)}"}
+    try:
+        first = _load_frame(first_frame) if first_frame else None
+        last = _load_frame(last_frame) if last_frame else None
+    except ValueError as e:
+        return {"error": f"input image error: {e}"}
+    try:
+        out_dir = resolve_output_dir(output_dir)
+    except OSError as e:
+        return {"error": f"cannot prepare output dir: {e}"}
+
+    try:
+        if model:
+            name, catalog, err = await _find_model(model, video=True)
+            if err or name is None:
+                return {"error": err}
+        else:
+            catalog = await _model_catalog()
+            names = sorted(_only(catalog, video=True)["presets"])
+            if not names and await _rescan_models():
+                catalog = await _model_catalog()
+                names = sorted(_only(catalog, video=True)["presets"])
+            if not names:
+                return {"error": "sd-server has no video model that sdcpppal can use. "
+                                 "HyperFlow H3 Flash FL2VA is detected automatically; load any other "
+                                 "one once in the sd-server web UI."}
+            name = catalog["current"] if catalog["current"] in names else names[0]
+        fmt = await _video_format()
+    except httpx.RequestError as e:
+        return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
+    except (httpx.HTTPError, ValueError) as e:
+        return {"error": f"cannot read sd-server model catalog: {e}"}
+
+    preset = catalog["presets"][name]
+    recipe = preset["recipe_info"]
+    guide = first or last
+    size = VIDEO_SIZES[orientation or (_pick_orientation(*guide.size) if guide else "landscape")]
+    frames, fps = _video_frames(seconds, recipe)
+    body: dict[str, Any] = {
+        "prompt": prompt, "negative_prompt": "", "seed": seed,
+        "width": size[0], "height": size[1],
+        "video_frames": frames, "fps": fps, "output_format": fmt,
+    }
+    if first:
+        body["init_image"] = _encode_frame(first, size)
+    if last:
+        body["end_image"] = _encode_frame(last, size)
+    # Always sent: these models only work with their recipe's own step schedule.
+    _apply_recipe_defaults(body, recipe.get("defaults") or {})
+    switched = not _is_loaded(name, catalog)
+    if switched:
+        body["model"] = {"recipe": preset["recipe"], "models": preset["models"]}
+    current = catalog["presets"].get(catalog["current"] or "")
+    if current and not _is_video(current):
+        _remember_image_model(catalog["current"])
+
+    try:
+        submit = await _post_json("/sdcpp/v1/vid_gen", body)
+    except httpx.HTTPStatusError as e:
+        return {"error": f"submit failed (HTTP {e.response.status_code}): {e.response.text[:500]}"}
+    except httpx.RequestError as e:
+        return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}"}
+    job_id = submit.get("id")
+    if not job_id:
+        return {"error": f"submission response missing id: {submit}"}
+    _video_jobs[job_id] = {
+        "prompt": prompt, "title": filename_prefix or _prompt_summary(prompt),
+        "prefix": filename_prefix or _slugify(_prompt_summary(prompt)), "out_dir": out_dir,
+        "model": name, "switched": switched, "inline": _inline_default if inline is None else inline,
+    }
+    return await _finish_video(job_id, wait, ctx)
+
+
+def _latest_video_job(job_id: str | None) -> str | None:
+    return job_id or next(reversed(_video_jobs), None)
+
+
+@mcp.tool(timeout=MAX_VIDEO_WAIT + READONLY_TOOL_TIMEOUT)
+async def check_video(
+    job_id: str | None = None, wait: float = DEFAULT_VIDEO_WAIT, ctx: Context | None = None
+) -> ToolResult | dict[str, Any]:
+    """Collect a video that generate_video left rendering: waits for it, saves it, returns its path.
+
+    Args:
+        job_id: From generate_video. Omit for the most recent video, e.g. when
+                the generate_video call itself timed out.
+        wait: Seconds to wait for it (max 780). 0 only checks.
+    """
+    job_id = _latest_video_job(job_id)
+    if not job_id:
+        return {"error": "no video has been started in this session; pass a job_id"}
+    return await _finish_video(job_id, wait, ctx)
+
+
+@mcp.tool
+async def cancel_video(job_id: str | None = None) -> dict[str, Any]:
+    """Stop a video that is queued or rendering. Only when the user asks to.
+
+    Args:
+        job_id: From generate_video. Omit for the most recent video.
+    """
+    job_id = _latest_video_job(job_id)
+    if not job_id:
+        return {"error": "no video has been started in this session; pass a job_id"}
+    try:
+        r = await _post_json(f"/sdcpp/v1/jobs/{job_id}/cancel", {})
+    except httpx.HTTPStatusError as e:
+        return {"error": f"cancel failed (HTTP {e.response.status_code}): {e.response.text[:300]}", "job_id": job_id}
+    except httpx.RequestError as e:
+        return {"error": f"cannot reach sd-server at {_sdcpp_host}: {e}", "job_id": job_id}
+    # A running job stops at its next checkpoint, so it may still say "generating".
+    return {"job_id": job_id, "status": r.get("status"), "cancel_requested": True}
+
+
 @mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def get_capabilities() -> dict[str, Any]:
     """Return the server's /sdcpp/v1/capabilities — model, defaults, samplers, schedulers, loras, limits, features."""
@@ -1464,7 +1916,10 @@ async def get_current_model() -> dict[str, Any]:
         return {"loaded": False, "error": "no model is loaded on sd-server"}
     recipe = status.get("recipe") if isinstance(status, dict) else None
     out = {**info, "loaded": True, "preset": name}
-    if recipe:
+    if recipe and _VIDEO_RECIPE_RE.search(recipe):
+        out["kind"] = "video"
+    elif recipe:
+        out["kind"] = "image"
         out["edits"] = _can_edit(recipe)
         if fmt := _PROMPT_FORMATS.get(recipe):
             out["prompt_format"] = fmt
@@ -1473,8 +1928,10 @@ async def get_current_model() -> dict[str, Any]:
 
 @mcp.tool(annotations=READONLY, timeout=READONLY_TOOL_TIMEOUT)
 async def list_models() -> dict[str, Any]:
-    """List image models you can generate with, by name.
+    """List the image and video models you can generate with, by name.
 
+    `kind` says which tool a model is for: "image" → generate_image,
+    "video" → generate_video.
     Pass a name as generate_image's `model` only when the user asks for that
     model or when nothing is loaded; otherwise omit `model` and the loaded
     one is used. Only models whose files exist on the server are listed.
@@ -1551,7 +2008,7 @@ def server_info() -> dict[str, Any]:
         "features": [
             "generate_image", "img2img", "inpaint", "control_net",
             "ref_images", "lora", "capabilities_discovery", "inline_images",
-            "model_presets",
+            "model_presets", "generate_video",
         ],
     }
 
@@ -1599,7 +2056,7 @@ def _load_config() -> dict:
 def main() -> None:
     global _project_root, _sdcpp_host, _default_output_dir
     global _inline_default, _inline_max_side, _default_model, _config_models
-    global _start_command, _start_timeout, _input_dirs
+    global _start_command, _start_timeout, _input_dirs, _video_max_seconds
 
     logging.basicConfig(
         level=logging.INFO,
@@ -1661,6 +2118,9 @@ def main() -> None:
         _start_command = shlex.split(sc) if isinstance(sc, str) else [str(x) for x in sc]
     if config.get("start_timeout"):
         _start_timeout = float(config["start_timeout"])
+
+    if config.get("video_max_seconds"):
+        _video_max_seconds = float(config["video_max_seconds"])
 
     if config.get("default_model"):
         _default_model = str(config["default_model"])

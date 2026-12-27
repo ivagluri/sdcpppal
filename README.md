@@ -95,6 +95,12 @@ generate_image(prompt="...", lora=[{"path": "mystyle.safetensors", "multiplier":
 # Write into the workspace so other MCPs can see the output
 generate_image(prompt="...", output_dir="./generated")
 
+# Video with sound (needs a video model, see "Video" below)
+generate_video(prompt="a fox trots through snow, camera tracking beside it")
+generate_video(prompt="she turns and smiles", first_frame="/path/portrait.png", seconds=8)
+check_video()    # collect a clip that was still rendering
+cancel_video()
+
 # Discovery
 get_capabilities()
 list_samplers()
@@ -123,6 +129,24 @@ get_current_model()
 
 By default, images go to `$XDG_DATA_HOME/sdcpppal/outputs` (i.e. `~/.local/share/sdcpppal/outputs`). To share output with other workspace-scoped MCPs, pass a **relative** `output_dir` — it will resolve under the current working directory.
 
+## Video
+
+`generate_video` makes 5 to 13 second clips with sound, from text or from a first and/or last frame. The shape follows the input image or `orientation`: landscape 864x480, portrait 480x864 or square 640x640, all about the same number of pixels. Steps and frame rate are fixed. Clips are saved as MP4 when sd-server has FFmpeg.
+
+[HyperFlow H3 Flash](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash) FL2VA is detected automatically once these files are in sd-server's model folders (check its license, which excludes several countries):
+
+| Folder | File |
+| --- | --- |
+| `diffusion_models` | `minimax_h3_fl2va_hyperflow_flash_14b-Q4_K_M.gguf` |
+| `text_encoders` | Qwen3-VL-4B, plus the [`mmh3-4b-ClipProj`](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) connector (or the MiniMax-H3 Qwen3-VL-32B alone) |
+| `vae` | [`minimax_h3_video_vae`, `minimax_h3_audio_vae`](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae) |
+
+Rendering takes minutes: on an RTX 5060 Ti 16GB, 5 seconds took 1:44 and 10 seconds 3:17. If a clip isn't done within `wait` seconds (default 600), the tool returns a `job_id` for `check_video`. 15-second clips can run a 16 GB card out of memory, hence the limit; change it with `video_max_seconds`.
+
+With ffmpeg on the machine running sdcpppal, the result also includes six frames so vision models can check the clip.
+
+sd-server holds one model at a time, so a video replaces the loaded image model. The next `generate_image` switches back by itself.
+
 ## Environment
 
 | Variable | Default | Description |
@@ -139,6 +163,7 @@ sdcpp_host = "http://localhost:1234"
 output_dir = "~/Pictures/sdcpppal"
 inline_images = true     # also return each image inline (JPEG preview)
 inline_max_side = 1024   # px, longest side of the preview
+video_max_seconds = 13   # longest clip generate_video accepts
 input_dirs = ["~/Pictures"]   # extra folders input/reference images may come from
 ```
 
