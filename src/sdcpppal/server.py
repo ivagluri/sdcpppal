@@ -1644,7 +1644,10 @@ async def _contact_sheet(path: Path, frame_count: int) -> tuple[str, str] | None
 def _video_result(meta: dict[str, Any], sheet: tuple[str, str] | None) -> ToolResult:
     content: list[TextContent | ImageContent] = [
         TextContent(type="text", text=json.dumps(meta)),
-        TextContent(type="text", text=f"{VIDEO_DISPLAY_RULE}\n{meta['display_markdown']}\n\n{meta['status_line']}"),
+        TextContent(type="text", text=(
+            f"{VIDEO_DISPLAY_RULE}\n{meta['display_markdown']}\n"
+            f"Below the video, add this status line exactly as given:\n{meta['status_line']}"
+        )),
     ]
     if sheet:
         content.append(TextContent(type="text", text="Frames from the clip, in order (only you can see this):"))

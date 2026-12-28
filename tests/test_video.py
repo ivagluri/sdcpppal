@@ -178,6 +178,10 @@ class TestGenerateVideo:
         assert out["path"] == str(saved) and out["seconds"] == 5.2
         assert out["display_markdown"] == f"[a fox runs](<{saved}>)"
         assert out["status_line"].startswith("5.2s video · " + HYPER_NAME + " (just loaded)")
+        reminder = S._video_result(out, None).content[1].text
+        assert reminder.endswith(
+            f"{out['display_markdown']}\nBelow the video, add this status line exactly as given:\n{out['status_line']}"
+        )
 
     async def test_schedule_is_sent_when_already_loaded(self, sd):
         fake = sd(loaded=("hyperflow-h3-flash-fl2va", HYPER))
